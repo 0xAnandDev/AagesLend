@@ -43,3 +43,4 @@ Thumbs.db
 
 # Local Anvil deployments change every run
 deployments/31337.json
+lcov.info
