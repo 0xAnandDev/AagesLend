@@ -66,6 +66,8 @@ contract ChainlinkOracle is IPriceOracle, Ownable2Step {
         FeedConfig memory cfg = feeds[asset];
         if (address(cfg.feed) == address(0)) revert FeedNotSet(asset);
 
+        // roundId/answeredInRound are deprecated in Chainlink's OCR feeds; staleness is checked via updatedAt.
+        // slither-disable-next-line unused-return
         (, int256 answer,, uint256 updatedAt,) = cfg.feed.latestRoundData();
         if (answer <= 0) revert InvalidPrice(asset, answer);
         if (updatedAt == 0 || updatedAt > block.timestamp || block.timestamp - updatedAt > cfg.heartbeat) {
@@ -83,6 +85,7 @@ contract ChainlinkOracle is IPriceOracle, Ownable2Step {
     function _checkSequencer() internal view {
         IAggregatorV3 seq = sequencerUptimeFeed;
         if (address(seq) == address(0)) return;
+        // slither-disable-next-line unused-return
         (, int256 answer, uint256 startedAt,,) = seq.latestRoundData();
         // answer: 0 = up, 1 = down. startedAt = when the current status began.
         if (answer != 0) revert SequencerDown();

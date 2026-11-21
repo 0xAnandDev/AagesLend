@@ -8,10 +8,12 @@ import {ChainlinkOracle} from "../src/oracle/ChainlinkOracle.sol";
 import {MockERC20} from "../src/mocks/MockERC20.sol";
 import {MockV3Aggregator} from "../src/mocks/MockV3Aggregator.sol";
 import {ALToken} from "../src/tokens/ALToken.sol";
+import {ALTokenVault} from "../src/vault/ALTokenVault.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 /// @title Deploy
 /// @notice Deploys the full protocol: test tokens, oracle (real Chainlink feeds when given, mocks otherwise),
-///         rate models, the pool and its three markets, then seeds liquidity and writes
+///         rate models, the pool and its three markets, an ERC-4626 vault per market, then seeds liquidity and writes
 ///         `deployments/<chainId>.json` for the frontend, indexer and keeper.
 /// @dev Optional env vars:
 ///      ETH_USD_FEED, BTC_USD_FEED, USDC_USD_FEED  Chainlink proxy addresses. Unset = deploy a mock feed.
@@ -41,6 +43,9 @@ contract Deploy is Script {
     InterestRateModel public stableIrm;
     InterestRateModel public volatileIrm;
     Feeds public feeds;
+    ALTokenVault public usdcVault;
+    ALTokenVault public wethVault;
+    ALTokenVault public wbtcVault;
 
     function run() external {
         bool isLocal = block.chainid == 31_337;
@@ -81,7 +86,12 @@ contract Deploy is Script {
         );
         pool.listMarket(address(wbtc), _alToken(wbtc), address(volatileIrm), _cfg(7000, 7500, 1000, 2000, 200e8, 150e8));
 
-        // 6. Starter liquidity so the app is usable straight away.
+        // 6. ERC-4626 wrappers so aggregators can integrate each market through the standard vault interface.
+        usdcVault = new ALTokenVault(pool, IERC20(address(usdc)), "Wrapped AagesLend USDC", "walUSDC");
+        wethVault = new ALTokenVault(pool, IERC20(address(weth)), "Wrapped AagesLend WETH", "walWETH");
+        wbtcVault = new ALTokenVault(pool, IERC20(address(wbtc)), "Wrapped AagesLend WBTC", "walWBTC");
+
+        // 7. Starter liquidity so the app is usable straight away.
         if (vm.envOr("SEED_LIQUIDITY", true)) _seed(deployer);
 
         vm.stopBroadcast();
@@ -166,6 +176,9 @@ contract Deploy is Script {
         vm.serializeAddress(o, "alUSDC", pool.getALToken(address(usdc)));
         vm.serializeAddress(o, "alWETH", pool.getALToken(address(weth)));
         vm.serializeAddress(o, "alWBTC", pool.getALToken(address(wbtc)));
+        vm.serializeAddress(o, "walUSDC", address(usdcVault));
+        vm.serializeAddress(o, "walWETH", address(wethVault));
+        vm.serializeAddress(o, "walWBTC", address(wbtcVault));
         vm.serializeAddress(o, "USDC_USD_FEED", feeds.usdc);
         vm.serializeAddress(o, "ETH_USD_FEED", feeds.weth);
         vm.serializeAddress(o, "BTC_USD_FEED", feeds.wbtc);

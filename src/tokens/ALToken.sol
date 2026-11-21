@@ -16,6 +16,7 @@ contract ALToken is ERC20 {
     uint8 private immutable _decimals;
 
     error OnlyPool();
+    error ZeroAddress();
 
     modifier onlyPool() {
         if (msg.sender != pool) revert OnlyPool();
@@ -25,6 +26,7 @@ contract ALToken is ERC20 {
     constructor(address pool_, address underlying_, uint8 decimals_, string memory name_, string memory symbol_)
         ERC20(name_, symbol_)
     {
+        if (pool_ == address(0) || underlying_ == address(0)) revert ZeroAddress();
         pool = pool_;
         underlying = underlying_;
         _decimals = decimals_;

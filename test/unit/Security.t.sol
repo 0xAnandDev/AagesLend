@@ -18,6 +18,13 @@ contract SecurityTest is BaseTest {
         pool.listMarket(address(junk), address(alJunk), address(stableIrm), _cfg(8000, 8500, 500, 1000));
     }
 
+    function test_alTokenRejectsZeroAddresses() public {
+        vm.expectRevert(ALToken.ZeroAddress.selector);
+        new ALToken(address(0), address(weth), 18, "x", "x");
+        vm.expectRevert(ALToken.ZeroAddress.selector);
+        new ALToken(address(pool), address(0), 18, "x", "x");
+    }
+
     function test_listMarketRejectsMismatchedALToken() public {
         MockERC20 t = new MockERC20("T", "T", 18, 0);
         ALToken wrongPool = new ALToken(address(0xBEEF), address(t), 18, "x", "x");

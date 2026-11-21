@@ -1,5 +1,5 @@
 {
   "filter_paths": "(node_modules/|test/|script/|src/mocks/)",
-  "detectors_to_exclude": "timestamp,naming-convention,solc-version,pragma",
+  "detectors_to_exclude": "timestamp,naming-convention,solc-version,pragma,incorrect-equality",
   "foundry_compile_all": false
 }

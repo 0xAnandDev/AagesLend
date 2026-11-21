@@ -8,6 +8,8 @@ import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+import {IERC3156FlashBorrower} from "@openzeppelin/contracts/interfaces/IERC3156FlashBorrower.sol";
+import {IERC3156FlashLender} from "@openzeppelin/contracts/interfaces/IERC3156FlashLender.sol";
 
 import {ALToken} from "./tokens/ALToken.sol";
 import {IPriceOracle} from "./interfaces/IPriceOracle.sol";
@@ -27,8 +29,10 @@ import {ILendingPool} from "./interfaces/ILendingPool.sol";
 ///      - Rounding always favors the protocol: shares minted and collateral valued round down; shares
 ///        burned, debt owed and debt valued round up.
 ///      - Pausing stops supply, withdraw, borrow and collateral changes. Repay and liquidate always work.
+///      - Flash loans (EIP-3156) lend idle cash for one transaction. The fee goes to protocol reserves. The
+///        callback cannot re-enter the pool, so share prices can't be read or used while cash is out.
 ///      - Fee-on-transfer and rebasing tokens are not supported.
-contract LendingPool is ILendingPool, Ownable2Step, Pausable, ReentrancyGuard {
+contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausable, ReentrancyGuard {
     using SafeERC20 for IERC20;
     using Math for uint256;
 
@@ -47,6 +51,9 @@ contract LendingPool is ILendingPool, Ownable2Step, Pausable, ReentrancyGuard {
     uint256 public constant FULL_LIQUIDATION_HF = 0.95e18;
     uint256 public constant MAX_LIQUIDATION_BONUS_BPS = 2000;
     uint256 public constant MAX_RESERVE_FACTOR_BPS = 5000;
+    /// @notice Flash loan fee, in bps of the amount borrowed (0.09%).
+    uint256 public constant FLASH_LOAN_FEE_BPS = 9;
+    bytes32 internal constant FLASH_LOAN_CALLBACK_SUCCESS = keccak256("ERC3156FlashBorrower.onFlashLoan");
 
     // ---------------------------------------------------------------------
     // Types and storage
@@ -140,6 +147,9 @@ contract LendingPool is ILendingPool, Ownable2Step, Pausable, ReentrancyGuard {
     );
     event BadDebtWrittenOff(address indexed borrower, address indexed asset, uint256 amount, uint256 coveredByReserves);
     event ReservesWithdrawn(address indexed asset, address indexed to, uint256 amount);
+    event FlashLoan(
+        address indexed receiver, address indexed initiator, address indexed asset, uint256 amount, uint256 fee
+    );
 
     // ---------------------------------------------------------------------
     // Errors
@@ -163,6 +173,7 @@ contract LendingPool is ILendingPool, Ownable2Step, Pausable, ReentrancyGuard {
     error SelfLiquidation();
     error OnlyALToken();
     error InvalidALToken();
+    error FlashLoanCallbackFailed();
 
     // ---------------------------------------------------------------------
     // Constructor
@@ -313,11 +324,59 @@ contract LendingPool is ILendingPool, Ownable2Step, Pausable, ReentrancyGuard {
 
         // repaid can round to 0 only when sweeping dust collateral; the write-off below then clears the debt.
         if (repaid != 0) _repay(dm, debtAsset, msg.sender, borrower, repaid);
+        // Trusted call to this market's own ALToken (no hooks); the whole function is nonReentrant.
+        // slither-disable-next-line reentrancy-no-eth
         cm.alToken.seize(borrower, msg.sender, sharesSeized);
 
         emit Liquidation(msg.sender, borrower, debtAsset, collateralAsset, repaid, seized, sharesSeized);
 
         if (!_hasAnySupply(borrower)) _writeOffBadDebt(borrower);
+    }
+
+    // ---------------------------------------------------------------------
+    // Flash loans (EIP-3156)
+    // ---------------------------------------------------------------------
+
+    /// @inheritdoc IERC3156FlashLender
+    function maxFlashLoan(address token) external view returns (uint256) {
+        Market storage m = _markets[token];
+        return m.listed && !paused() ? m.cash : 0;
+    }
+
+    /// @inheritdoc IERC3156FlashLender
+    function flashFee(address token, uint256 amount) public view returns (uint256) {
+        if (!_markets[token].listed) revert MarketNotListed(token);
+        return amount.mulDiv(FLASH_LOAN_FEE_BPS, BPS, Math.Rounding.Ceil);
+    }
+
+    /// @notice Lend `amount` of `token` to `receiver` for the length of its `onFlashLoan` callback. The receiver
+    ///         must approve the pool for `amount + fee`, which is pulled back after the callback.
+    /// @dev `nonReentrant`: the receiver can't call back into the pool while the cash is out, so no share price
+    ///      or health check ever sees the temporarily missing cash. The fee is added to cash and reserves together,
+    ///      so suppliers' claims are unchanged and the protocol keeps the fee.
+    function flashLoan(IERC3156FlashBorrower receiver, address token, uint256 amount, bytes calldata data)
+        external
+        nonReentrant
+        whenNotPaused
+        returns (bool)
+    {
+        if (amount == 0) revert ZeroAmount();
+        Market storage m = _accrue(token);
+        if (amount > m.cash) revert InsufficientLiquidity();
+        uint256 fee = flashFee(token, amount);
+
+        IERC20(token).safeTransfer(address(receiver), amount);
+        if (receiver.onFlashLoan(msg.sender, token, amount, fee, data) != FLASH_LOAN_CALLBACK_SUCCESS) {
+            revert FlashLoanCallbackFailed();
+        }
+        // EIP-3156: the lender pulls principal + fee from the receiver, which approved it inside onFlashLoan.
+        // slither-disable-next-line arbitrary-send-erc20
+        IERC20(token).safeTransferFrom(address(receiver), address(this), amount + fee);
+
+        m.cash += fee;
+        m.reserves += fee;
+        emit FlashLoan(address(receiver), msg.sender, token, amount, fee);
+        return true;
     }
 
     // ---------------------------------------------------------------------
@@ -608,7 +667,8 @@ contract LendingPool is ILendingPool, Ownable2Step, Pausable, ReentrancyGuard {
         address borrower,
         uint256 repay_
     ) internal view returns (uint256 repaid, uint256 seized, uint256 shares) {
-        SeizeVars memory v;
+        // slither-disable-next-line uninitialized-local
+        SeizeVars memory v; // every field is assigned below; a struct only to avoid stack-too-deep
         v.debtPrice = oracle.getPrice(debtAsset);
         v.collPrice = oracle.getPrice(collateralAsset);
         v.debtUnit = 10 ** dm.decimals;

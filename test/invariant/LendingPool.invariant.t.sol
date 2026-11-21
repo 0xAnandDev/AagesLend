@@ -73,11 +73,17 @@ contract LendingPoolInvariantTest is StdInvariant, BaseTest {
         assertFalse(handler.exchangeRateDecreased());
     }
 
+    /// Flash loans only ever add their exact fee to reserves.
+    function invariant_flashLoanFeesGoToReserves() public view {
+        assertFalse(handler.flashLoanFeeMismatch());
+    }
+
     /// Run with -vv to see how much real activity the fuzzer generated.
     function invariant_callSummary() public view {
         console.log("calls", handler.calls());
         console.log("borrows", handler.successfulBorrows());
         console.log("withdraws", handler.successfulWithdraws());
         console.log("liquidations", handler.successfulLiquidations());
+        console.log("flash loans", handler.successfulFlashLoans());
     }
 }

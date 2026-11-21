@@ -5,9 +5,10 @@ import {Test} from "forge-std/Test.sol";
 import {LendingPool} from "../../src/LendingPool.sol";
 import {MockERC20} from "../../src/mocks/MockERC20.sol";
 import {MockV3Aggregator} from "../../src/mocks/MockV3Aggregator.sol";
+import {IERC3156FlashBorrower} from "@openzeppelin/contracts/interfaces/IERC3156FlashBorrower.sol";
 
 /// @notice Drives random sequences of user actions against the pool for invariant testing.
-contract Handler is Test {
+contract Handler is Test, IERC3156FlashBorrower {
     LendingPool public pool;
     MockERC20[] public tokens;
     MockV3Aggregator[] public feeds;
@@ -23,6 +24,9 @@ contract Handler is Test {
     uint256 public successfulBorrows;
     uint256 public successfulLiquidations;
     uint256 public successfulWithdraws;
+    uint256 public successfulFlashLoans;
+    /// Set if a flash loan changed reserves by anything other than exactly its fee.
+    bool public flashLoanFeeMismatch;
 
     constructor(LendingPool pool_, MockERC20[] memory tokens_, MockV3Aggregator[] memory feeds_) {
         pool = pool_;
@@ -136,6 +140,31 @@ contract Handler is Test {
             if (_totalScaledDebtSum(borrower) == 0 && scaledBefore != 0) badDebtOccurred = true;
         } catch {}
         _after();
+    }
+
+    /// Flash-borrow part of a market's cash; the handler is the receiver and repays principal plus fee.
+    function flashLoan(uint256 tokenSeed, uint256 amount) external {
+        MockERC20 t = tokens[bound(tokenSeed, 0, tokens.length - 1)];
+        uint256 cash = pool.maxFlashLoan(address(t));
+        if (cash == 0) return;
+        amount = bound(amount, 1, cash);
+        uint256 fee = pool.flashFee(address(t), amount);
+        t.mint(address(this), fee);
+        uint256 reservesBefore = pool.getMarket(address(t)).reserves;
+        pool.flashLoan(this, address(t), amount, "");
+        // getMarket simulates accrual; same block, so only the fee can have moved reserves.
+        if (pool.getMarket(address(t)).reserves != reservesBefore + fee) flashLoanFeeMismatch = true;
+        successfulFlashLoans++;
+        _after();
+    }
+
+    function onFlashLoan(address, address token, uint256 amount, uint256 fee, bytes calldata)
+        external
+        returns (bytes32)
+    {
+        require(msg.sender == address(pool), "only pool");
+        MockERC20(token).approve(address(pool), amount + fee);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
     }
 
     // ------------------------------------------------------------- helpers

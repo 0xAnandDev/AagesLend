@@ -19,7 +19,10 @@ export const deployments = {
     "chainId": 31337,
     "deployer": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
     "mockFeeds": true,
-    "startBlock": 0
+    "startBlock": 1,
+    "walUSDC": "0x3Aa5ebB10DC797CAC828524e59A333d0A371443c",
+    "walWBTC": "0x59b670e9fA9D0A427751Af201D676719a970857b",
+    "walWETH": "0xc6e7DF5E7b4f2A278906862b61205850344D4e7d"
   }
 } as const;
 

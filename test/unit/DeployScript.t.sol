@@ -24,6 +24,9 @@ contract DeployScriptTest is Test {
         assertEq(pool.getMarket(address(d.usdc())).totalSupplied, 1_000_000e6);
         assertEq(pool.getMarket(address(d.weth())).price, 3000e18);
         assertEq(address(d.oracle().sequencerUptimeFeed()), address(0), "no sequencer feed locally");
+        assertEq(d.usdcVault().asset(), address(d.usdc()));
+        assertEq(address(d.wethVault().alToken()), pool.getALToken(address(d.weth())));
+        assertEq(d.wbtcVault().totalAssets(), 0);
     }
 
     function test_deployScriptOnL2UsesSequencerFeed() public {

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Copies ABIs from Foundry's out/ and addresses from deployments/ into the frontend as typed TS modules.
-// Usage: forge build && node scripts/export-abis.mjs
+// Copies ABIs from Foundry's out/ and addresses from deployments/ into the frontend (and the pool ABI into the
+// indexer and keeper) as typed TS modules. Run it right after any deploy; no manual edits are needed.
+// Usage: forge build && node scripts/export-abis.mjs   (or: npm run export-abis)
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,7 +9,15 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = join(root, "out");
 const target = join(root, "frontend", "src", "contracts");
-const contracts = ["LendingPool", "ALToken", "ChainlinkOracle", "InterestRateModel", "MockERC20", "MockV3Aggregator"];
+const contracts = [
+  "LendingPool",
+  "ALToken",
+  "ALTokenVault",
+  "ChainlinkOracle",
+  "InterestRateModel",
+  "MockERC20",
+  "MockV3Aggregator",
+];
 
 if (!existsSync(outDir)) {
   console.error("out/ not found. Run `forge build` first.");
@@ -43,9 +52,28 @@ const deployments = {};
 if (existsSync(deploymentsDir)) {
   for (const file of readdirSync(deploymentsDir).filter((f) => f.endsWith(".json"))) {
     const d = JSON.parse(readFileSync(join(deploymentsDir, file), "utf8"));
+    const fromReceipts = deployBlockFromBroadcast(d.chainId, d.LendingPool);
+    if (fromReceipts !== undefined && fromReceipts !== d.startBlock) {
+      // On Arbitrum, Solidity's block.number is the L1 block, so the script can't record the real L2 block.
+      // The broadcast receipts have it; the indexer starts from here.
+      d.startBlock = fromReceipts;
+      writeFileSync(join(deploymentsDir, file), JSON.stringify(d, null, 2) + "\n");
+    }
     deployments[d.chainId] = d;
   }
 }
+/** Earliest receipt block of the latest Deploy broadcast for `chainId`, if it deployed this pool address. */
+function deployBlockFromBroadcast(chainId, poolAddress) {
+  const file = join(root, "broadcast", "Deploy.s.sol", String(chainId), "run-latest.json");
+  if (!existsSync(file)) return undefined;
+  const run = JSON.parse(readFileSync(file, "utf8"));
+  const deploysPool = (run.transactions ?? []).some(
+    (t) => t.contractName === "LendingPool" && t.contractAddress?.toLowerCase() === poolAddress?.toLowerCase(),
+  );
+  const blocks = (run.receipts ?? []).map((r) => Number(BigInt(r.blockNumber))).filter((n) => n > 0);
+  return deploysPool && blocks.length ? Math.min(...blocks) : undefined;
+}
+
 writeFileSync(
   join(target, "deployments.ts"),
   `${header}\nexport const deployments = ${JSON.stringify(deployments, null, 2)} as const;\n\nexport type SupportedChainId = keyof typeof deployments;\n`,
