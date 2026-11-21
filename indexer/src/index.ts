@@ -1,7 +1,8 @@
 import { ponder, type Context, type Event } from "ponder:registry";
 import schema from "ponder:schema";
+import { LendingPoolAbi } from "../abis/LendingPoolAbi";
 
-const { activity, borrower } = schema;
+const { activity, borrower, marketSnapshot } = schema;
 
 type AnyEvent = Event<"LendingPool:Supply">; // shape shared by every event: block, log, transaction
 
@@ -79,4 +80,38 @@ ponder.on("LendingPool:Liquidation", async ({ event, context }) => {
 ponder.on("LendingPool:BadDebtWrittenOff", async ({ event, context }) => {
   const { borrower: user, asset, amount } = event.args;
   await record(context, event, { kind: "badDebt", user, asset, amount });
+});
+
+ponder.on("LendingPool:FlashLoan", async ({ event, context }) => {
+  const { receiver, initiator, asset, amount } = event.args;
+  await record(context, event, { kind: "flashLoan", user: initiator, asset, amount, counterparty: receiver });
+});
+
+/** Rate history: snapshot the market (as the contract reports it) at the end of each block it accrued in. */
+ponder.on("LendingPool:InterestAccrued", async ({ event, context }) => {
+  const { asset, borrowIndex } = event.args;
+  const m = await context.client.readContract({
+    abi: LendingPoolAbi,
+    address: event.log.address,
+    functionName: "getMarket",
+    args: [asset],
+    blockNumber: event.block.number,
+  });
+  const values = {
+    chainId: context.chain.id,
+    asset,
+    blockNumber: event.block.number,
+    timestamp: event.block.timestamp,
+    utilization: m.utilization,
+    borrowRate: m.borrowRate,
+    supplyRate: m.supplyRate,
+    borrowIndex,
+    totalSupplied: m.totalSupplied,
+    totalDebt: m.totalDebt,
+    reserves: m.reserves,
+  };
+  await context.db
+    .insert(marketSnapshot)
+    .values({ id: `${asset}-${event.block.number}`, ...values })
+    .onConflictDoUpdate(values);
 });

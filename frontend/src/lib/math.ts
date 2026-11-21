@@ -1,6 +1,10 @@
 /**
  * Pure position math mirroring LendingPool so the UI can preview a transaction before it is signed.
  * All USD values are 1e18-scaled, like the contract's getUserAccountData.
+ *
+ * Rounding follows the contract (always in the protocol's favor): collateral is valued rounding down and debt
+ * rounding up. The contract applies LTV / threshold per market, so a preview can differ from the result by at
+ * most 1 wei of USD per market; the e2e suite checks this against a live Anvil chain.
  */
 export const WAD = 10n ** 18n;
 export const BPS = 10_000n;
@@ -23,8 +27,11 @@ export type MarketParams = {
   liquidationThreshold: number; // bps
 };
 
-export function toUsd(amount: bigint, decimals: number, price: bigint): bigint {
-  return (amount * price) / 10n ** BigInt(decimals);
+/** Token amount to 1e18 USD. Debt is valued rounding up (`roundUp`), collateral rounding down. */
+export function toUsd(amount: bigint, decimals: number, price: bigint, roundUp = false): bigint {
+  const unit = 10n ** BigInt(decimals);
+  const product = amount * price;
+  return roundUp ? (product + unit - 1n) / unit : product / unit;
 }
 
 export function fromUsd(usd: bigint, decimals: number, price: bigint): bigint {
@@ -47,6 +54,7 @@ export function previewAccount(
   countsAsCollateral: boolean,
 ): AccountData {
   const usd = toUsd(amount, market.decimals, market.price);
+  const debtUsd = toUsd(amount, market.decimals, market.price, true);
   const next = { ...account };
   if ((action === "supply" || action === "withdraw") && countsAsCollateral) {
     const ltvPart = (usd * BigInt(market.ltv)) / BPS;
@@ -61,7 +69,7 @@ export function previewAccount(
       next.liquidationLimitUsd = sub(next.liquidationLimitUsd, ltPart);
     }
   }
-  if (action === "borrow") next.debtUsd += usd;
+  if (action === "borrow") next.debtUsd += debtUsd;
   if (action === "repay") next.debtUsd = sub(next.debtUsd, usd);
   next.healthFactor = healthFactor(next.liquidationLimitUsd, next.debtUsd);
   return next;
@@ -92,6 +100,11 @@ export function maxWithdraw(
   const byLimit = fromUsd(excessCollateralUsd, market.decimals, market.price);
   if (byLimit < cap) cap = byLimit;
   return cap;
+}
+
+/** True if the account would be over its borrow limit: the check the contract runs after borrow/withdraw. */
+export function exceedsBorrowLimit(account: AccountData): boolean {
+  return account.debtUsd > account.borrowLimitUsd;
 }
 
 export type HealthLevel = "none" | "safe" | "warning" | "danger";

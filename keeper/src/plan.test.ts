@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { planLiquidation, WAD, type MarketInfo } from "./plan.ts";
+import { netProfitUsd, planLiquidation, WAD, type MarketInfo } from "./plan.ts";
 
 const USDC = "0x0000000000000000000000000000000000000001" as const;
 const WETH = "0x0000000000000000000000000000000000000002" as const;
@@ -42,4 +42,12 @@ test("keeper balance limits the repay", () => {
 test("no plan without balance or below minimum profit", () => {
   assert.equal(planLiquidation((WAD * 90n) / 100n, positions, markets, new Map()), null);
   assert.equal(planLiquidation((WAD * 90n) / 100n, positions, markets, rich, 10_000n * WAD), null);
+});
+
+test("net profit subtracts gas valued at the ETH price", () => {
+  // $50 bonus, 400k gas at 0.1 gwei, ETH $3000 => gas costs $0.12
+  const net = netProfitUsd(50n * WAD, 400_000n, 100_000_000n, 3000n * WAD);
+  assert.equal(net, 50n * WAD - (12n * WAD) / 100n);
+  // A tiny bonus can be eaten entirely by gas.
+  assert.ok(netProfitUsd(WAD / 100n, 400_000n, 100_000_000n, 3000n * WAD) < 0n);
 });

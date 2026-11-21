@@ -19,13 +19,18 @@ async function anvil(method: string, params: unknown[] = []) {
   });
 }
 
-/** Click "Approve" if the modal asks for it (allowance may be left over from an earlier run). */
-async function approveIfNeeded(page: Page, symbol: string) {
-  const approve = page.getByRole("dialog").getByRole("button", { name: `Approve ${symbol}` });
-  if (await approve.isVisible()) {
-    await approve.click();
+/**
+ * Click "Approve" if the modal asks for it (allowance may be left over from an earlier run). Waits until the
+ * main button settles on either label, because the allowance is read asynchronously.
+ */
+async function approveIfNeeded(page: Page, symbol: string, action: string) {
+  const main = page.getByRole("dialog").getByRole("button", { name: new RegExp(`^(Approve ${symbol}|${action})$`) });
+  await expect(main).toBeEnabled();
+  if ((await main.textContent()) === `Approve ${symbol}`) {
+    await main.click();
     await confirm(page, new RegExp(`Approve ${symbol}`));
   }
+  await expect(page.getByRole("dialog").getByRole("button", { name: new RegExp(`^${action}$`) })).toBeEnabled();
 }
 
 test.beforeAll(async () => {
@@ -48,7 +53,7 @@ test("supply WETH, borrow USDC, then repay it all", async ({ page }) => {
   await wethRow.getByRole("button", { name: "Supply" }).click();
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("Amount").fill("2");
-  await approveIfNeeded(page, "WETH");
+  await approveIfNeeded(page, "WETH", "Supply");
   await dialog.getByRole("button", { name: /^Supply$/ }).click();
   await confirm(page, /Supply 2 WETH/);
 
@@ -77,7 +82,7 @@ test("supply WETH, borrow USDC, then repay it all", async ({ page }) => {
   // Repay everything.
   await page.getByRole("button", { name: "Repay" }).first().click();
   await dialog.getByRole("button", { name: "MAX" }).click();
-  await approveIfNeeded(page, "USDC");
+  await approveIfNeeded(page, "USDC", "Repay");
   await dialog.getByRole("button", { name: /^Repay$/ }).click();
   await confirm(page, /Repay/);
   await expect(page.getByText("No open loans.")).toBeVisible();

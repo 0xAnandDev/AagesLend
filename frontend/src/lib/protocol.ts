@@ -1,4 +1,5 @@
-import type { Address } from "viem";
+import type { Abi, Address } from "viem";
+import { aLTokenAbi, chainlinkOracleAbi, mockERC20Abi } from "../contracts/abis";
 import { deployments } from "../contracts/deployments";
 
 export type Deployment = {
@@ -50,7 +51,15 @@ export function explorerAddress(chainId: number, address: string): string | unde
   return undefined;
 }
 
-/** Friendly text for the pool's custom errors. */
+/**
+ * Custom errors of the contracts the pool calls into. The oracle's errors (stale price, sequencer down) and token
+ * errors bubble up through the pool unchanged, so they're added to every simulation's ABI for decoding.
+ */
+export const errorAbi = [...chainlinkOracleAbi, ...mockERC20Abi, ...aLTokenAbi].filter(
+  (item) => item.type === "error",
+) as Abi;
+
+/** Friendly text for the protocol's custom errors. */
 export const ERROR_MESSAGES: Record<string, string> = {
   ExceedsBorrowLimit: "This would put you over your borrow limit.",
   InsufficientLiquidity: "Not enough liquidity in this market right now.",
@@ -69,4 +78,10 @@ export const ERROR_MESSAGES: Record<string, string> = {
   SequencerGracePeriodNotOver: "The sequencer just came back up. Prices unlock after a 1-hour grace period.",
   PriceOutOfBounds: "The oracle price is outside its safety bounds.",
   FaucetCooldown: "You can use the faucet once per day per token.",
+  InvalidPrice: "The oracle returned an invalid price for this asset.",
+  FeedNotSet: "This asset has no price feed configured.",
+  MarketNotListed: "This asset isn't listed in the pool.",
+  ERC20InsufficientBalance: "Your wallet doesn't hold enough of this token.",
+  ERC20InsufficientAllowance: "The pool isn't approved to move that much. Approve again and retry.",
+  OwnableUnauthorizedAccount: "Only the protocol admin can do this.",
 };

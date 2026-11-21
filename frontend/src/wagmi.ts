@@ -11,7 +11,9 @@ import { mock } from "wagmi/connectors";
 import { arbitrumSepolia, foundry } from "wagmi/chains";
 import type { Chain } from "viem";
 
-const wanted = (import.meta.env.VITE_CHAINS ?? "local,arbitrumSepolia").split(",").map((s) => s.trim());
+// Production builds (e.g. Vercel) default to Arbitrum Sepolia only; dev servers also offer the local Anvil chain.
+const defaultChains = import.meta.env.PROD ? "arbitrumSepolia" : "local,arbitrumSepolia";
+const wanted = (import.meta.env.VITE_CHAINS || defaultChains).split(",").map((s) => s.trim());
 const chains = [
   ...(wanted.includes("local") ? [foundry] : []),
   ...(wanted.includes("arbitrumSepolia") ? [arbitrumSepolia] : []),

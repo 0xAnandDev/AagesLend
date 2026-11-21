@@ -2,9 +2,11 @@
  * AagesLend liquidation keeper.
  *
  * Loop: fetch the borrower list (Ponder indexer, or contract logs as a fallback), read every borrower's
- * health factor in one multicall, and liquidate anyone under 1.0 with the most profitable debt/collateral
- * pair. Every liquidation is simulated before it is sent, so a race with another keeper costs no gas.
+ * health factor in one batched RPC request, and liquidate anyone under 1.0 using their largest debt and
+ * collateral. Every liquidation is simulated first (a race with another keeper costs no gas), then its gas is
+ * estimated and it is only sent if the collateral bonus minus gas clears MIN_PROFIT_USD.
  */
+import "./env.ts";
 import { readFileSync } from "node:fs";
 import {
   createPublicClient,
@@ -20,7 +22,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { arbitrumSepolia, foundry } from "viem/chains";
 import { LendingPoolAbi } from "../abis/LendingPoolAbi.ts";
-import { planLiquidation, WAD, type BorrowerPosition, type MarketInfo } from "./plan.ts";
+import { netProfitUsd, planLiquidation, WAD, type BorrowerPosition, type MarketInfo } from "./plan.ts";
 
 const CHAINS: Record<string, Chain> = { anvil: foundry, arbitrumSepolia };
 const chain = CHAINS[process.env.KEEPER_CHAIN ?? "anvil"];
@@ -34,11 +36,12 @@ if (!key) throw new Error("Set KEEPER_PRIVATE_KEY (a dedicated hot wallet holdin
 const rpcUrl = process.env.KEEPER_RPC_URL ?? (chain.id === foundry.id ? "http://127.0.0.1:8545" : undefined);
 const indexerUrl = process.env.INDEXER_URL ?? "http://localhost:42069";
 const pollMs = Number(process.env.POLL_MS ?? 5_000);
-const minBonusUsd = BigInt(Math.round(Number(process.env.MIN_PROFIT_USD ?? 0) * 1e6)) * 10n ** 12n;
+const minProfitUsd = BigInt(Math.round(Number(process.env.MIN_PROFIT_USD ?? 0) * 1e6)) * 10n ** 12n;
 const once = process.argv.includes("--once");
 
 const deployment = JSON.parse(readFileSync(new URL(`../../deployments/${chain.id}.json`, import.meta.url), "utf8")) as {
   LendingPool: Address;
+  WETH: Address;
   startBlock: number;
 };
 const pool = deployment.LendingPool;
@@ -134,28 +137,42 @@ async function tick() {
       positions.push({ asset: m.asset, supplied, debt, isCollateral });
     }
 
-    const plan = planLiquidation(hf, positions, ms, balances, minBonusUsd);
+    const plan = planLiquidation(hf, positions, ms, balances);
     if (!plan) {
-      log("underwater but no profitable plan (check keeper balances)", { borrower, hf: formatUnits(hf, 18) });
+      log("underwater but nothing to liquidate (check keeper balances)", { borrower, hf: formatUnits(hf, 18) });
       continue;
     }
 
     try {
       await ensureAllowance(plan.debtAsset, plan.repayAmount);
-      const { request } = await publicClient.simulateContract({
+      const call = {
         account,
         address: pool,
         abi: LendingPoolAbi,
         functionName: "liquidate",
         args: [plan.collateralAsset, plan.debtAsset, borrower, plan.repayAmount],
-      });
-      const hash = await walletClient.writeContract(request);
+      } as const;
+      const { request } = await publicClient.simulateContract(call);
+      const [gas, gasPrice] = await Promise.all([publicClient.estimateContractGas(call), publicClient.getGasPrice()]);
+      const ethPrice = ms.find((m) => m.asset.toLowerCase() === deployment.WETH.toLowerCase())?.price ?? 0n;
+      const profit = netProfitUsd(plan.expectedBonusUsd, gas, gasPrice, ethPrice);
+      if (profit < minProfitUsd) {
+        log("skipped: not profitable after gas", {
+          borrower,
+          bonusUsd: formatUnits(plan.expectedBonusUsd, 18),
+          netUsd: formatUnits(profit, 18),
+        });
+        continue;
+      }
+      // +25% gas: interest accrual between estimate and inclusion adds storage writes.
+      const hash = await walletClient.writeContract({ ...request, gas: (gas * 125n) / 100n });
       const receipt = await publicClient.waitForTransactionReceipt({ hash });
       log("liquidated", {
         borrower,
         hf: formatUnits(hf, 18),
         repayUsd: formatUnits(plan.repayUsd, 18),
         expectedBonusUsd: formatUnits(plan.expectedBonusUsd, 18),
+        expectedNetUsd: formatUnits(profit, 18),
         tx: hash,
         status: receipt.status,
       });

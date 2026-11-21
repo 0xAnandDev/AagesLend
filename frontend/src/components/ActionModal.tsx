@@ -7,6 +7,7 @@ import type { Market, Position } from "../hooks/useProtocol";
 import { useTransactor } from "../hooks/useTransactor";
 import { formatToken, formatUsd } from "../lib/format";
 import {
+  exceedsBorrowLimit,
   MAX_UINT,
   maxBorrow,
   maxWithdraw,
@@ -71,8 +72,10 @@ export function ActionModal({ pool, market, position, account, initialAction, on
   const preview = amount ? previewAccount(account, action, amount, market.params, action === "supply" ? countsAsCollateral : position.isCollateral) : account;
   const tooMuch = amount !== null && amount > max;
 
-  // Full withdraw / full repay send type(uint256).max so dust interest accrued meanwhile is included.
-  const isFullWithdraw = action === "withdraw" && amount === position.supplied && account.debtUsd === 0n;
+  // Full withdraw / full repay send type(uint256).max so dust interest accrued meanwhile is included. A full
+  // withdraw is only safe to send as MAX when it can't affect the borrow limit.
+  const isFullWithdraw =
+    action === "withdraw" && amount === position.supplied && (account.debtUsd === 0n || !position.isCollateral);
   const isFullRepay = action === "repay" && amount === position.debt && position.walletBalance > position.debt;
   const sendAmount = isFullWithdraw || isFullRepay ? MAX_UINT : (amount ?? 0n);
 
@@ -118,8 +121,9 @@ export function ActionModal({ pool, market, position, account, initialAction, on
   let disabled = !!pending || !amount || amount === 0n || tooMuch;
   if (amount === null) buttonLabel = "Invalid amount";
   else if (tooMuch) buttonLabel = action === "borrow" ? "Exceeds borrow limit" : "Amount too high";
-  else if (action === "borrow" && preview.healthFactor < WAD) {
-    buttonLabel = "Would be liquidatable";
+  else if ((action === "borrow" || action === "withdraw") && amount && exceedsBorrowLimit(preview)) {
+    // The contract reverts with ExceedsBorrowLimit; block it here so the wallet never opens.
+    buttonLabel = preview.healthFactor < WAD ? "Would be liquidatable" : "Exceeds borrow limit";
     disabled = true;
   }
   if (pending) buttonLabel = pending + "…";

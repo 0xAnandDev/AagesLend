@@ -212,6 +212,8 @@ export default function Galaxy({
       gl.clearColor(0, 0, 0, 1);
     }
 
+    // Assigned once below, after resize() (which reads it) is defined.
+    // eslint-disable-next-line prefer-const
     let program;
 
     function resize() {

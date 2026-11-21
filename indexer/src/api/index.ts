@@ -4,7 +4,7 @@ import { db } from "ponder:api";
 import schema from "ponder:schema";
 import { and, desc, eq, graphql, replaceBigInts } from "ponder";
 
-const { activity, borrower } = schema;
+const { activity, borrower, marketSnapshot } = schema;
 
 const app = new Hono();
 
@@ -33,6 +33,19 @@ app.get("/activity", async (c) => {
 /** GET /borrowers : every address that has borrowed (the keeper re-checks each on-chain). */
 app.get("/borrowers", async (c) => {
   const rows = await db.select().from(borrower).orderBy(desc(borrower.lastActivity));
+  return c.json(replaceBigInts(rows, (v) => v.toString()));
+});
+
+/** GET /markets/:asset/history?limit=200 : rate and utilization snapshots for one market, newest first. */
+app.get("/markets/:asset/history", async (c) => {
+  const asset = c.req.param("asset").toLowerCase() as `0x${string}`;
+  const limit = Math.min(Number(c.req.query("limit") ?? 200), 1000);
+  const rows = await db
+    .select()
+    .from(marketSnapshot)
+    .where(eq(marketSnapshot.asset, asset))
+    .orderBy(desc(marketSnapshot.blockNumber))
+    .limit(limit);
   return c.json(replaceBigInts(rows, (v) => v.toString()));
 });
 

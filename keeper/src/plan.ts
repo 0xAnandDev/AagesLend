@@ -77,3 +77,12 @@ export function planLiquidation(
 
   return { debtAsset: debt.p.asset, collateralAsset: coll.p.asset, repayAmount, repayUsd, expectedBonusUsd };
 }
+
+/**
+ * Expected profit of a liquidation in 1e18 USD: the collateral bonus minus the gas the transaction will burn.
+ * Gas is paid in ETH, so it is valued at the ETH (WETH market) price. Can be negative.
+ */
+export function netProfitUsd(expectedBonusUsd: bigint, gasUnits: bigint, gasPriceWei: bigint, ethPriceUsd: bigint): bigint {
+  const gasCostUsd = (gasUnits * gasPriceWei * ethPriceUsd) / WAD;
+  return expectedBonusUsd - gasCostUsd;
+}
