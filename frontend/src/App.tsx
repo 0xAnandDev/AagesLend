@@ -6,6 +6,7 @@ import LandingPage from "./pages/LandingPage";
 const Dashboard = lazy(() => import("./pages/Dashboard"));
 const Faucet = lazy(() => import("./pages/Faucet"));
 const Activity = lazy(() => import("./pages/Activity"));
+const Risk = lazy(() => import("./pages/Risk"));
 const NotFound = lazy(() => import("./pages/NotFound"));
 
 export default function App() {
@@ -18,6 +19,7 @@ export default function App() {
             <Route path="/dashboard" element={<Dashboard />} />
             <Route path="/faucet" element={<Faucet />} />
             <Route path="/activity" element={<Activity />} />
+            <Route path="/risk" element={<Risk />} />
             <Route path="/lend" element={<Navigate to="/dashboard" replace />} />
             <Route path="/borrow" element={<Navigate to="/dashboard" replace />} />
             <Route path="*" element={<NotFound />} />

@@ -36,6 +36,8 @@ export type Market = {
   supplyRate: bigint;
   exchangeRate: bigint;
   price: bigint;
+  flags: number; // LendingPool.FLAG_* bits (frozen / paused actions)
+  deficit: bigint; // bad debt not yet paid back, in token units
   params: MarketParams;
 };
 
@@ -76,6 +78,8 @@ export function useMarkets() {
           supplyRate: m.supplyRate,
           exchangeRate: m.exchangeRate,
           price: m.price,
+          flags: m.flags,
+          deficit: m.deficit,
           params: {
             decimals: m.decimals,
             price: m.price,

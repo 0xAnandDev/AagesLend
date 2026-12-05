@@ -18,14 +18,23 @@ import {
   createPublicClient,
   createTestClient,
   createWalletClient,
+  encodeFunctionData,
   http,
   maxUint256,
   parseUnits,
+  zeroHash,
   type Address,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { foundry } from "viem/chains";
-import { aLTokenVaultAbi, lendingPoolAbi, mockERC20Abi, mockV3AggregatorAbi } from "../contracts/abis";
+import {
+  aLTokenVaultAbi,
+  lendingPoolAbi,
+  mockERC20Abi,
+  mockV3AggregatorAbi,
+  poolConfiguratorAbi,
+  timelockControllerAbi,
+} from "../contracts/abis";
 import { deployments } from "../contracts/deployments";
 import { fetchFromIndexer, fetchFromRpc } from "../lib/activity";
 import {
@@ -51,7 +60,11 @@ const USDC = d.USDC as Address;
 const WETH = d.WETH as Address;
 const WBTC = d.WBTC as Address;
 
-// Anvil's public test keys: #0 deployer/admin, #2 keeper bot, #3 this test's user.
+const configurator = d.PoolConfigurator as Address;
+const timelock = d.TimelockController as Address;
+
+// Anvil's public test keys: #0 deployer (locally also the guardian and the timelock proposer), #2 keeper bot,
+// #3 this test's user.
 const admin = privateKeyToAccount("0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80");
 const keeper = privateKeyToAccount("0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a");
 const user = privateKeyToAccount("0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6");
@@ -154,8 +167,17 @@ async function actAndComparePreview(action: Action, asset: Address, amount: bigi
   return { before, after, preview };
 }
 
-async function setPrice(feed: string, usd: bigint) {
+/** Primary feed -> its mock secondary source, so normal price moves keep both sources in agreement. */
+const SECONDARY: Record<string, string | undefined> = {
+  [String(d.USDC_USD_FEED)]: d.USDC_USD_FEED_2 as string | undefined,
+  [String(d.ETH_USD_FEED)]: d.ETH_USD_FEED_2 as string | undefined,
+  [String(d.BTC_USD_FEED)]: d.BTC_USD_FEED_2 as string | undefined,
+};
+
+async function setPrice(feed: string, usd: bigint, alsoSecondary = true) {
   await send(asAdmin, feed as Address, mockV3AggregatorAbi, "updateAnswer", [usd * 10n ** 8n]);
+  const second = SECONDARY[feed];
+  if (alsoSecondary && second) await send(asAdmin, second as Address, mockV3AggregatorAbi, "updateAnswer", [usd * 10n ** 8n]);
 }
 
 async function refreshFeeds(prices: { eth: bigint; btc: bigint }) {
@@ -170,8 +192,10 @@ describe("AagesLend on Anvil", () => {
     await test.increaseTime({ seconds: 86_401 });
     await test.mine({ blocks: 1 });
     await refreshFeeds({ eth: 3000n, btc: 90_000n });
-    const paused = await pub.readContract({ address: pool, abi: lendingPoolAbi, functionName: "paused" });
-    if (paused) await send(asAdmin, pool, lendingPoolAbi, "unpause");
+    for (const asset of [USDC, WETH, WBTC]) {
+      const m = await pub.readContract({ address: pool, abi: lendingPoolAbi, functionName: "getMarket", args: [asset] });
+      if (m.flags !== 0) throw new Error("A market is frozen or paused; redeploy (npm run e2e:local starts fresh).");
+    }
     for (const token of [USDC, WETH, WBTC]) {
       await send(asUser, token, mockERC20Abi, "approve", [pool, maxUint256]);
     }
@@ -264,14 +288,33 @@ describe("AagesLend on Anvil", () => {
     expect(grew).toBeLessThanOrEqual((expected * 1001n) / 1000n + 2n);
   });
 
-  it("pausing blocks borrows but never repay", async () => {
-    await send(asAdmin, pool, lendingPoolAbi, "pause");
-    expect(await revertName("borrow", [USDC, parseUnits("1", 6)])).toBe("EnforcedPause");
-    expect(await revertName("supply", [USDC, parseUnits("1", 6), user.address])).toBe("EnforcedPause");
+  it("a guardian freeze blocks new borrows but never repay; only the timelock can unfreeze, after its delay", async () => {
+    await send(asAdmin, configurator, poolConfiguratorAbi, "guardianFreeze", [USDC]);
+    expect(await revertName("borrow", [USDC, parseUnits("1", 6)])).toBe("MarketFrozen");
+    expect(await revertName("supply", [USDC, parseUnits("1", 6), user.address])).toBe("MarketFrozen");
     await actAndComparePreview("repay", USDC, parseUnits("100", 6), () =>
       send(asUser, pool, lendingPoolAbi, "repay", [USDC, parseUnits("100", 6), user.address]),
     );
-    await send(asAdmin, pool, lendingPoolAbi, "unpause");
+
+    // Unfreeze = configurator.setMarketFlags(USDC, 0), queued in the timelock.
+    const data = encodeFunctionData({ abi: poolConfiguratorAbi, functionName: "setMarketFlags", args: [USDC, 0] });
+    const delay = await pub.readContract({ address: timelock, abi: timelockControllerAbi, functionName: "getMinDelay" });
+    const op = [configurator, 0n, data, zeroHash, zeroHash] as const;
+    await send(asAdmin, timelock, timelockControllerAbi, "schedule", [...op, delay]);
+    await expect(pub.simulateContract({ account: admin, address: timelock, abi: timelockControllerAbi, functionName: "execute", args: op })).rejects.toThrow();
+    await test.increaseTime({ seconds: Number(delay) });
+    await test.mine({ blocks: 1 });
+    await send(asAdmin, timelock, timelockControllerAbi, "execute", [...op]);
+    expect((await market(USDC)).flags).toBe(0);
+  });
+
+  it("borrowing stops by itself while price sources disagree, and resumes when they agree", async () => {
+    await setPrice(d.ETH_USD_FEED as string, 3000n); // both sources at $3,000
+    await send(asAdmin, d.ETH_USD_FEED_2 as Address, mockV3AggregatorAbi, "updateAnswer", [3300n * 10n ** 8n]);
+    expect(await revertName("borrow", [USDC, parseUnits("1", 6)])).toBe("PriceDeviation"); // WETH is collateral
+    await send(asUser, pool, lendingPoolAbi, "repay", [USDC, parseUnits("10", 6), user.address]); // repay still works
+    await setPrice(d.ETH_USD_FEED as string, 3000n);
+    expect(await revertName("borrow", [USDC, parseUnits("1", 6)])).toBeUndefined();
   });
 
   it("repays MAX with no interest dust left, then withdraws MAX", async () => {
@@ -357,7 +400,10 @@ describe("AagesLend on Anvil", () => {
       expect(indexed.map((i) => i.id).sort()).toEqual(items.map((i) => i.id).sort());
       const history = await fetch(new URL(`/markets/${USDC}/history?limit=5`, INDEXER)).then((r) => r.json());
       expect(history.length).toBeGreaterThan(0);
-      expect(BigInt(history[0].utilization)).toBeGreaterThan(0n);
+      // The keeper closed the only USDC loan in full, so the newest snapshot is 0% like the chain; earlier ones aren't.
+      const onChain = await pub.readContract({ address: pool, abi: lendingPoolAbi, functionName: "getMarket", args: [USDC] });
+      expect(BigInt(history[0].utilization)).toBe(onChain.utilization);
+      expect(history.some((h: { utilization: string }) => BigInt(h.utilization) > 0n)).toBe(true);
     }
   });
 });

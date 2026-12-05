@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { useAccount } from "wagmi";
+import type { Abi } from "viem";
 import { erc20Abi, formatUnits, parseUnits } from "viem";
 import { FiX } from "react-icons/fi";
 import { lendingPoolAbi } from "../contracts/abis";
 import type { Market, Position } from "../hooks/useProtocol";
 import { useTransactor } from "../hooks/useTransactor";
+import { useSimulation } from "../hooks/useSimulation";
+import { blockedReason } from "../lib/flags";
 import { formatToken, formatUsd } from "../lib/format";
 import {
   exceedsBorrowLimit,
@@ -37,7 +40,7 @@ export function ActionModal({ pool, market, position, account, initialAction, on
   const [useMax, setUseMax] = useState(false);
   const { run, pending } = useTransactor();
   const { token, decimals } = market;
-  const { address: user } = useAccount();
+  const { address: user, chainId } = useAccount();
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
@@ -80,8 +83,34 @@ export function ActionModal({ pool, market, position, account, initialAction, on
   const sendAmount = isFullWithdraw || isFullRepay ? MAX_UINT : (amount ?? 0n);
 
   // Repaying everything needs a little extra allowance for interest that accrues before the tx lands.
+  // Approve debt + 0.5% but only ask again under debt + 0.1%: otherwise the debt read after the approval block
+  // (which has accrued a little more interest) would ask for a second approval right away.
   const required = action === "supply" ? (amount ?? 0n) : action === "repay" ? (isFullRepay ? (position.debt * 1005n) / 1000n : (amount ?? 0n)) : 0n;
-  const needsApproval = required > 0n && position.allowance < required;
+  const minAllowance = isFullRepay ? (position.debt * 1001n) / 1000n : required;
+  const needsApproval = required > 0n && position.allowance < minAllowance;
+  const blocked = blockedReason(market.flags, action, account.debtUsd > 0n, position.isCollateral);
+
+  const callArgs =
+    action === "borrow" ? [token.address, sendAmount] : [token.address, sendAmount, user]; // supply(onBehalfOf) / withdraw(to) / repay(onBehalfOf)
+  // Dry-run the exact call the wallet will be asked to sign (skipped until the approval is in place).
+  const simulation = useSimulation(
+    user && amount && amount > 0n && amount <= max && !needsApproval
+      ? { address: pool, abi: lendingPoolAbi as Abi, functionName: action, args: callArgs, account: user }
+      : null,
+    chainId,
+  );
+
+  // Before / after of everything this action changes, for the preview table.
+  const walletAfter =
+    action === "supply" || action === "repay"
+      ? position.walletBalance - (amount ?? 0n)
+      : position.walletBalance + (amount ?? 0n);
+  const suppliedAfter =
+    action === "supply" ? position.supplied + (amount ?? 0n) : action === "withdraw" ? position.supplied - (amount ?? 0n) : position.supplied;
+  const debtAfter =
+    action === "borrow" ? position.debt + (amount ?? 0n) : action === "repay" ? position.debt - (amount ?? 0n) : position.debt;
+  const powerBefore = account.borrowLimitUsd > account.debtUsd ? account.borrowLimitUsd - account.debtUsd : 0n;
+  const powerAfter = preview.borrowLimitUsd > preview.debtUsd ? preview.borrowLimitUsd - preview.debtUsd : 0n;
 
   const submit = async () => {
     if (!amount || !user) return;
@@ -94,15 +123,11 @@ export function ActionModal({ pool, market, position, account, initialAction, on
       });
       return;
     }
-    const args =
-      action === "borrow"
-        ? [token.address, sendAmount]
-        : [token.address, sendAmount, user]; // supply(onBehalfOf) / withdraw(to) / repay(onBehalfOf)
     const ok = await run(`${LABELS[action]} ${formatToken(amount, decimals)} ${token.symbol}`, {
       address: pool,
       abi: lendingPoolAbi,
       functionName: action,
-      args,
+      args: callArgs,
     });
     if (ok) onClose();
   };
@@ -119,13 +144,17 @@ export function ActionModal({ pool, market, position, account, initialAction, on
 
   let buttonLabel = needsApproval ? `Approve ${token.symbol}` : LABELS[action];
   let disabled = !!pending || !amount || amount === 0n || tooMuch;
-  if (amount === null) buttonLabel = "Invalid amount";
+  if (blocked) {
+    buttonLabel = action === "withdraw" ? "Withdraw paused" : action === "supply" ? "Supply unavailable" : "Borrow unavailable";
+    disabled = true;
+  } else if (amount === null) buttonLabel = "Invalid amount";
   else if (tooMuch) buttonLabel = action === "borrow" ? "Exceeds borrow limit" : "Amount too high";
   else if ((action === "borrow" || action === "withdraw") && amount && exceedsBorrowLimit(preview)) {
     // The contract reverts with ExceedsBorrowLimit; block it here so the wallet never opens.
     buttonLabel = preview.healthFactor < WAD ? "Would be liquidatable" : "Exceeds borrow limit";
     disabled = true;
   }
+  if (!blocked && simulation.status === "revert" && amount && !tooMuch) disabled = true;
   if (pending) buttonLabel = pending + "…";
 
   return (
@@ -193,27 +222,42 @@ export function ActionModal({ pool, market, position, account, initialAction, on
           <p className="mt-1 text-xs text-gray-500">{formatUsd(usdValue)}</p>
         </div>
 
-        <dl className="mt-5 space-y-2 rounded-xl border border-white/5 bg-black/40 p-4 text-sm">
-          {showHf && (
-            <div className="flex justify-between">
-              <dt className="text-gray-400">Health factor</dt>
-              <dd>
-                <HealthFactorChange from={account.healthFactor} to={preview.healthFactor} />
-              </dd>
-            </div>
-          )}
-          <div className="flex justify-between">
-            <dt className="text-gray-400">Borrow limit</dt>
-            <dd className="font-mono">
-              {formatUsd(account.borrowLimitUsd)} → {formatUsd(preview.borrowLimitUsd)}
-            </dd>
-          </div>
+        {blocked && (
+          <p role="alert" className="mt-4 rounded-xl border border-amber-400/30 bg-amber-500/10 p-3 text-xs text-amber-200">
+            {blocked}
+          </p>
+        )}
+
+        <div className="mt-5 rounded-xl border border-white/5 bg-black/40 p-4 text-sm">
+          <p className="label mb-2">Transaction preview</p>
+          <table className="w-full" aria-label="Before and after">
+            <thead>
+              <tr className="text-left text-xs text-gray-500">
+                <th className="pb-1 font-normal"></th>
+                <th className="pb-1 text-right font-normal">Now</th>
+                <th className="pb-1 text-right font-normal">After</th>
+              </tr>
+            </thead>
+            <tbody className="font-mono">
+              <DiffRow label={`Wallet ${token.symbol}`} from={formatToken(position.walletBalance, decimals)} to={formatToken(walletAfter < 0n ? 0n : walletAfter, decimals)} />
+              <DiffRow label="Supplied" from={formatToken(position.supplied, decimals)} to={formatToken(suppliedAfter < 0n ? 0n : suppliedAfter, decimals)} />
+              <DiffRow label="Debt" from={formatToken(position.debt, decimals)} to={formatToken(debtAfter < 0n ? 0n : debtAfter, decimals)} />
+              <DiffRow label="Borrow limit" from={formatUsd(account.borrowLimitUsd)} to={formatUsd(preview.borrowLimitUsd)} />
+              <DiffRow label="Borrowing power" from={formatUsd(powerBefore)} to={formatUsd(powerAfter)} />
+              {showHf && (
+                <tr>
+                  <td className="py-0.5 font-sans text-gray-400">Health factor</td>
+                  <td colSpan={2} className="py-0.5 text-right">
+                    <HealthFactorChange from={account.healthFactor} to={preview.healthFactor} />
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
           {action === "supply" && (
-            <div className="flex justify-between">
-              <dt className="text-gray-400">Used as collateral</dt>
-              <dd>{countsAsCollateral ? "Yes" : "No"}</dd>
-            </div>
+            <p className="mt-2 text-xs text-gray-400">Used as collateral: {countsAsCollateral ? "yes" : "no"}</p>
           )}
+          <SimulationLine state={simulation} needsApproval={needsApproval} hasAmount={!!amount && amount > 0n} />
           {action === "repay" && position.walletBalance < position.debt && (
             <p className="pt-1 text-xs text-amber-200">
               Your wallet holds less {token.symbol} than you owe, so MAX repays part of the debt.
@@ -224,7 +268,7 @@ export function ActionModal({ pool, market, position, account, initialAction, on
               Step 1 of 2: approve the pool to move exactly this much {token.symbol}. Then confirm the {LABELS[action].toLowerCase()}.
             </p>
           )}
-        </dl>
+        </div>
 
         <button className="btn-primary mt-5 w-full !py-3 text-base" disabled={disabled} onClick={submit}>
           {buttonLabel}
@@ -232,4 +276,42 @@ export function ActionModal({ pool, market, position, account, initialAction, on
       </div>
     </div>
   );
+}
+
+function DiffRow({ label, from, to }: { label: string; from: string; to: string }) {
+  const changed = from !== to;
+  return (
+    <tr>
+      <td className="py-0.5 font-sans text-gray-400">{label}</td>
+      <td className="py-0.5 text-right text-gray-300">{from}</td>
+      <td className={`py-0.5 text-right ${changed ? "text-white" : "text-gray-500"}`}>{changed ? `→ ${to}` : "unchanged"}</td>
+    </tr>
+  );
+}
+
+function SimulationLine({
+  state,
+  needsApproval,
+  hasAmount,
+}: {
+  state: ReturnType<typeof useSimulation>;
+  needsApproval: boolean;
+  hasAmount: boolean;
+}) {
+  if (!hasAmount) return null;
+  if (needsApproval) return <p className="mt-2 text-xs text-gray-500">Simulation runs after the approval.</p>;
+  if (state.status === "running") return <p className="mt-2 text-xs text-gray-500">Simulating on the latest block…</p>;
+  if (state.status === "ok")
+    return (
+      <p className="mt-2 text-xs text-emerald-400" data-testid="simulation-ok">
+        Simulated on the latest block: this transaction goes through.
+      </p>
+    );
+  if (state.status === "revert")
+    return (
+      <p className="mt-2 text-xs text-red-400" role="alert" data-testid="simulation-revert">
+        Simulation failed: {state.message}
+      </p>
+    );
+  return null;
 }

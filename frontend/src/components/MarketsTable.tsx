@@ -2,6 +2,7 @@ import type { Market } from "../hooks/useProtocol";
 import { formatBps, formatPct, formatToken, formatUsd } from "../lib/format";
 import { toUsd } from "../lib/math";
 import { TokenIcon } from "./TokenIcon";
+import { statusLabel } from "../lib/flags";
 import type { Action } from "../lib/math";
 
 type Props = {
@@ -37,6 +38,9 @@ export function MarketsTable({ markets, onAction, canAct }: Props) {
                     <div>
                       <p className="font-medium">{m.token.symbol}</p>
                       <p className="text-xs text-gray-500">{m.token.name}</p>
+                      {statusLabel(m.flags) && (
+                        <p className="mt-0.5 text-xs text-amber-300">{statusLabel(m.flags)}</p>
+                      )}
                     </div>
                   </div>
                 </td>

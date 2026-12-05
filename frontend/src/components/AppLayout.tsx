@@ -2,7 +2,7 @@ import { useState } from "react";
 import { NavLink, Outlet, Link } from "react-router-dom";
 import { ConnectButton } from "@rainbow-me/rainbowkit";
 import { useAccount, useConnect, useSwitchChain } from "wagmi";
-import { FiActivity, FiDroplet, FiGrid, FiMenu, FiX } from "react-icons/fi";
+import { FiActivity, FiDroplet, FiGrid, FiMenu, FiShield, FiX } from "react-icons/fi";
 import { DEV_WALLET_ENABLED } from "../wagmi";
 import { useDeployment } from "../hooks/useProtocol";
 import { Toasts } from "./Toasts";
@@ -11,6 +11,7 @@ const NAV = [
   { to: "/dashboard", label: "Dashboard", icon: FiGrid },
   { to: "/faucet", label: "Faucet & demo", icon: FiDroplet },
   { to: "/activity", label: "Activity", icon: FiActivity },
+  { to: "/risk", label: "Risk & admin", icon: FiShield },
 ];
 
 function DevWalletButton() {

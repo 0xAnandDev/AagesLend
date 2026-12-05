@@ -62,6 +62,9 @@ test("supply WETH, borrow USDC, then repay it all", async ({ page }) => {
   await usdcRow.getByRole("button", { name: "Borrow" }).click();
   await dialog.getByLabel("Amount").fill("1000");
   await expect(dialog.getByText("Health factor")).toBeVisible();
+  // Before/after preview, and the transaction simulated against the chain before the wallet is asked to sign.
+  await expect(dialog.getByText("Transaction preview")).toBeVisible();
+  await expect(dialog.getByTestId("simulation-ok")).toBeVisible({ timeout: 15_000 });
   await dialog.getByRole("button", { name: /^Borrow$/ }).click();
   await confirm(page, /Borrow 1,000 USDC/);
   await expect(page.getByRole("heading", { name: "Your borrows" })).toBeVisible();
@@ -86,4 +89,12 @@ test("supply WETH, borrow USDC, then repay it all", async ({ page }) => {
   await dialog.getByRole("button", { name: /^Repay$/ }).click();
   await confirm(page, /Repay/);
   await expect(page.getByText("No open loans.")).toBeVisible();
+});
+
+test("risk page shows live parameters, the timelock and the guardian", async ({ page }) => {
+  await page.goto("/risk");
+  await expect(page.getByRole("heading", { name: "Risk parameters and admin powers" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Who can change what" })).toBeVisible();
+  const markets = page.getByRole("row").filter({ hasText: "WETH" }).first();
+  await expect(markets.getByText("Open", { exact: true })).toBeVisible({ timeout: 15_000 });
 });
