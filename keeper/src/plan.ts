@@ -60,7 +60,10 @@ export function planLiquidation(
   }
   if (!debt || !coll) return null;
 
-  const maxRepay = healthFactor < FULL_LIQUIDATION_HF ? debt.p.debt : debt.p.debt / 2n;
+  // Full close: ask for 0.1% more than the debt read now. Interest accrues before the transaction lands, and the
+  // pool clamps the repayment to the real debt; asking for the stale amount would leave a few wei of debt, which
+  // the pool's dust rule rejects (DustLeftover).
+  const maxRepay = healthFactor < FULL_LIQUIDATION_HF ? debt.p.debt + debt.p.debt / 1000n + 1n : debt.p.debt / 2n;
   const balance = keeperBalances.get(debt.p.asset.toLowerCase()) ?? 0n;
   // Don't repay more than the collateral can pay back (plus bonus); the pool would refund the rest anyway.
   const collCapUsd = (coll.usd * BPS) / (BPS + BigInt(coll.m.liquidationBonus));

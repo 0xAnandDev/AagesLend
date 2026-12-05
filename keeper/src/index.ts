@@ -9,6 +9,8 @@
 import "./env.ts";
 import { readFileSync } from "node:fs";
 import {
+  BaseError,
+  ContractFunctionRevertedError,
   createPublicClient,
   createWalletClient,
   erc20Abi,
@@ -178,7 +180,15 @@ async function tick() {
       });
       balances.set(plan.debtAsset.toLowerCase(), (balances.get(plan.debtAsset.toLowerCase()) ?? 0n) - plan.repayAmount);
     } catch (err) {
-      log("liquidation skipped", { borrower, reason: err instanceof Error ? err.message.split("\n")[0] : String(err) });
+      // Name the custom error (e.g. DustLeftover, HealthFactorOk after a race) rather than viem's generic first line.
+      const reverted = err instanceof BaseError ? err.walk((e) => e instanceof ContractFunctionRevertedError) : null;
+      const reason =
+        reverted instanceof ContractFunctionRevertedError && reverted.data?.errorName
+          ? reverted.data.errorName
+          : err instanceof Error
+            ? err.message.split("\n")[0]
+            : String(err);
+      log("liquidation skipped", { borrower, reason });
     }
   }
 }

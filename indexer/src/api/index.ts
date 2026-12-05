@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import { db } from "ponder:api";
+import { db, publicClients } from "ponder:api";
 import schema from "ponder:schema";
 import { and, desc, eq, graphql, replaceBigInts } from "ponder";
 
@@ -47,6 +47,35 @@ app.get("/markets/:asset/history", async (c) => {
     .orderBy(desc(marketSnapshot.blockNumber))
     .limit(limit);
   return c.json(replaceBigInts(rows, (v) => v.toString()));
+});
+
+/**
+ * GET /healthz : indexing lag against the chain head. 200 when the indexed block is within
+ * HEALTH_MAX_LAG_BLOCKS of the head, 503 otherwise (Ponder's own /health only says the process is up,
+ * and /ready only that the historical backfill finished).
+ */
+app.get("/healthz", async (c) => {
+  const maxLag = BigInt(process.env.HEALTH_MAX_LAG_BLOCKS ?? 100);
+  const chainName = process.env.PONDER_CHAIN ?? "anvil";
+  const client = (publicClients as Record<string, { getBlockNumber: () => Promise<bigint> }>)[chainName];
+  try {
+    const port = process.env.PORT ?? "42069";
+    const [head, status] = await Promise.all([
+      client!.getBlockNumber(),
+      fetch(`http://127.0.0.1:${port}/status`, { signal: AbortSignal.timeout(3_000) }).then(
+        (r) => r.json() as Promise<Record<string, { block: { number: number } }>>,
+      ),
+    ]);
+    const indexed = BigInt(status[chainName]?.block.number ?? 0);
+    const lag = head > indexed ? head - indexed : 0n;
+    const ok = lag <= maxLag;
+    return c.json(
+      { ok, chain: chainName, head: head.toString(), indexed: indexed.toString(), lagBlocks: lag.toString(), database: process.env.DATABASE_URL ? "postgres" : "pglite" },
+      ok ? 200 : 503,
+    );
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message.split("\n")[0] }, 503);
+  }
 });
 
 export default app;

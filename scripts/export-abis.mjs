@@ -11,6 +11,8 @@ const outDir = join(root, "out");
 const target = join(root, "frontend", "src", "contracts");
 const contracts = [
   "LendingPool",
+  "PoolConfigurator",
+  "TimelockController",
   "ALToken",
   "ALTokenVault",
   "ChainlinkOracle",
@@ -35,9 +37,10 @@ for (const name of contracts) {
 }
 writeFileSync(join(target, "abis.ts"), abis);
 
-// The indexer and keeper only need the pool ABI.
-const poolArtifact = JSON.parse(readFileSync(join(outDir, "LendingPool.sol", "LendingPool.json"), "utf8"));
-for (const dir of ["indexer", "keeper"]) {
+// The indexer and keeper only need the pool ABI; the monitor also watches the configurator, timelock and oracle.
+const artifact = (name) => JSON.parse(readFileSync(join(outDir, `${name}.sol`, `${name}.json`), "utf8"));
+const poolArtifact = artifact("LendingPool");
+for (const dir of ["indexer", "keeper", "monitor"]) {
   const abiDir = join(root, dir, "abis");
   if (!existsSync(join(root, dir))) continue;
   mkdirSync(abiDir, { recursive: true });
@@ -45,6 +48,13 @@ for (const dir of ["indexer", "keeper"]) {
     join(abiDir, "LendingPoolAbi.ts"),
     `${header}\nexport const LendingPoolAbi = ${JSON.stringify(poolArtifact.abi, null, 2)} as const;\n`,
   );
+}
+if (existsSync(join(root, "monitor"))) {
+  let extra = header;
+  for (const name of ["PoolConfigurator", "TimelockController", "ChainlinkOracle"]) {
+    extra += `\nexport const ${name}Abi = ${JSON.stringify(artifact(name).abi, null, 2)} as const;\n`;
+  }
+  writeFileSync(join(root, "monitor", "abis", "AdminAbis.ts"), extra);
 }
 
 const deploymentsDir = join(root, "deployments");

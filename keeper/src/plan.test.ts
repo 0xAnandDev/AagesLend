@@ -30,8 +30,9 @@ test("close factor caps the repay at 50% above HF 0.95", () => {
 test("full repay allowed under HF 0.95, but capped by what the collateral covers", () => {
   const plan = planLiquidation((WAD * 90n) / 100n, positions, markets, rich);
   assert.ok(plan);
-  // $1800 of collateral / 1.05 = $1714.28 > $1500 debt, so the full debt.
-  assert.equal(plan.repayAmount, 1500n * 10n ** 6n);
+  // $1800 of collateral / 1.05 = $1714.28 > $1500 debt, so the full debt plus a 0.1% buffer for interest that
+  // accrues before inclusion (the pool clamps to the real debt, so no dust is left behind).
+  assert.equal(plan.repayAmount, 1500n * 10n ** 6n + 1_500_000n + 1n);
 });
 
 test("keeper balance limits the repay", () => {

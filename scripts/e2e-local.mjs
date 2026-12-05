@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // One-command local verification of the whole stack on a fresh Anvil chain:
-//   anvil -> deploy -> export ABIs -> Ponder indexer -> Playwright UI test -> protocol e2e suite (incl. keeper bot)
+//   anvil -> deploy -> VerifyDeployment -> pause drill (simulated) -> export ABIs -> Ponder indexer (+ /healthz)
+//   -> Playwright UI test -> protocol e2e suite (incl. keeper bot, guardian freeze, timelock) -> monitor tick
 // Usage (repo root): npm run e2e:local            (add --no-ui to skip the Playwright browser test)
-// Needs: Foundry (anvil, forge) on PATH, `npm install` done in frontend/, indexer/ and keeper/,
+// Needs: Foundry (anvil, forge) on PATH, `npm install` done in frontend/, indexer/, keeper/ and monitor/,
 //        and `npx playwright install chromium` once for the UI test.
 // Extra forge flags can be passed with FORGE_ARGS (e.g. FORGE_ARGS="--offline").
 import { spawn, spawnSync } from "node:child_process";
@@ -26,7 +27,14 @@ function run(cmd, args, opts = {}) {
 }
 
 function start(cmd, args, opts = {}) {
-  const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], shell: win, ...opts, env: { ...process.env, ...opts.env } });
+  // detached on POSIX = own process group, so stopAll can kill npm *and* what it started (ponder, vite).
+  const child = spawn(cmd, args, {
+    stdio: ["ignore", "pipe", "pipe"],
+    shell: win,
+    detached: !win,
+    ...opts,
+    env: { ...process.env, ...opts.env },
+  });
   const tag = `[${cmd === "npm" ? args[args.length - 1] : cmd}]`;
   child.stdout.on("data", (b) => process.env.E2E_VERBOSE && process.stdout.write(`${tag} ${b}`));
   child.stderr.on("data", (b) => process.stderr.write(`${tag} ${b}`));
@@ -38,7 +46,13 @@ function stopAll() {
   for (const c of children) {
     if (c.exitCode !== null) continue;
     if (win) spawnSync("taskkill", ["/pid", String(c.pid), "/T", "/F"], { stdio: "ignore" });
-    else c.kill("SIGTERM");
+    else {
+      try {
+        process.kill(-c.pid, "SIGTERM");
+      } catch {
+        c.kill("SIGTERM");
+      }
+    }
   }
 }
 
@@ -80,6 +94,16 @@ async function main() {
     ["script", "script/Deploy.s.sol:Deploy", "--rpc-url", RPC, "--private-key", ANVIL_KEY_0, "--broadcast", ...forgeExtra],
     { cwd: root },
   );
+
+  step("VerifyDeployment: roles, timelock, feeds and parameters against script/config/RiskConfig.sol");
+  run("forge", ["script", "script/VerifyDeployment.s.sol:VerifyDeployment", "--rpc-url", RPC, ...forgeExtra], {
+    cwd: root,
+    env: { EXPECTED_TIMELOCK_DELAY: "60", REQUIRE_SECONDARY_FEEDS: "true" },
+  });
+
+  step("Pause drill (simulated against the live chain, nothing is broadcast)");
+  run("forge", ["script", "script/PauseDrill.s.sol:PauseDrill", "--rpc-url", RPC, ...forgeExtra], { cwd: root });
+
   run("node", ["scripts/export-abis.mjs"], { cwd: root });
 
   step("Starting the Ponder indexer");
@@ -92,6 +116,8 @@ async function main() {
       return false;
     }
   }, "the indexer", 120_000);
+  const health = await (await fetch(`${INDEXER}/healthz`)).json();
+  if (!health.ok) throw new Error(`indexer /healthz not ok: ${JSON.stringify(health)}`);
 
   if (!skipUi) {
     step("Playwright: UI flow with the dev wallet");
@@ -101,8 +127,14 @@ async function main() {
     });
   }
 
-  step("Protocol e2e: preview math vs chain, pause, interest, ERC-4626, keeper liquidation, activity");
+  step("Protocol e2e: preview math vs chain, guardian freeze + timelock, oracle deviation, interest, ERC-4626, keeper, activity");
   run("npm", ["run", "test:anvil"], { cwd: join(root, "frontend"), env: { INDEXER_URL: INDEXER, ANVIL_RPC_URL: RPC } });
+
+  step("Monitor: one tick over the whole run (admin events, oracles, utilization, top borrowers), auto-freeze dry run");
+  run("npm", ["run", "once"], {
+    cwd: join(root, "monitor"),
+    env: { MONITOR_CHAIN: "anvil", MONITOR_RPC_URLS: RPC, INDEXER_URL: INDEXER, AUTO_FREEZE: "dry-run", LARGE_FLOW_USD: "100000" },
+  });
 
   step("All local e2e checks passed");
 }
