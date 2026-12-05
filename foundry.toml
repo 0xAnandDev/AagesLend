@@ -8,6 +8,8 @@ solc_version = "0.8.24"
 evm_version = "cancun"
 optimizer = true
 optimizer_runs = 200
+# via-IR keeps LendingPool well under the 24,576-byte EIP-170 limit (about 17.3 KB vs 25.9 KB without it).
+via_ir = true
 remappings = [
   "@openzeppelin/contracts/=node_modules/@openzeppelin/contracts/",
   "forge-std/=node_modules/forge-std/src/",
@@ -48,3 +50,9 @@ tab_width = 4
 bracket_spacing = false
 int_types = "long"
 number_underscore = "thousands"
+
+# Fast local iteration only (no via-IR, no size limit). CI and the size gate use the default profile.
+[profile.fast]
+via_ir = false
+# Without via-IR LendingPool is ~25.9 KB, so lift the EIP-170 limit for this test-only profile.
+code_size_limit = 49152

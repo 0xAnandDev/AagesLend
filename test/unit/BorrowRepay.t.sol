@@ -3,7 +3,6 @@ pragma solidity ^0.8.24;
 
 import {BaseTest} from "../utils/BaseTest.sol";
 import {LendingPool} from "../../src/LendingPool.sol";
-import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 
 contract BorrowRepayTest is BaseTest {
     function setUp() public override {
@@ -46,7 +45,7 @@ contract BorrowRepayTest is BaseTest {
         LendingPool.AssetConfig memory c = _cfg(8000, 8500, 500, 1000);
         c.borrowEnabled = false;
         vm.prank(admin);
-        pool.setAssetConfig(address(usdc), c);
+        configurator.setAssetConfig(address(usdc), c);
         vm.prank(bob);
         vm.expectRevert(LendingPool.BorrowNotEnabled.selector);
         pool.borrow(address(usdc), 1e6);
@@ -56,17 +55,16 @@ contract BorrowRepayTest is BaseTest {
         LendingPool.AssetConfig memory c = _cfg(8000, 8500, 500, 1000);
         c.borrowCap = 1000e6;
         vm.prank(admin);
-        pool.setAssetConfig(address(usdc), c);
+        configurator.setAssetConfig(address(usdc), c);
         vm.prank(bob);
         vm.expectRevert(LendingPool.BorrowCapExceeded.selector);
         pool.borrow(address(usdc), 1001e6);
     }
 
     function test_borrow_revertsWhenPaused() public {
-        vm.prank(admin);
-        pool.pause();
+        _guardianFlags(usdc, 4); // FLAG_BORROW_PAUSED
         vm.prank(bob);
-        vm.expectRevert(Pausable.EnforcedPause.selector);
+        vm.expectRevert(abi.encodeWithSelector(LendingPool.ActionPaused.selector, address(usdc)));
         pool.borrow(address(usdc), 1e6);
     }
 
@@ -110,8 +108,8 @@ contract BorrowRepayTest is BaseTest {
 
     function test_repay_worksWhilePaused() public {
         _borrow(bob, usdc, 500e6);
-        vm.prank(admin);
-        pool.pause();
+        _guardianFlags(usdc, 15); // frozen + every action paused
+        _guardianFlags(weth, 15);
         vm.prank(bob);
         pool.repay(address(usdc), 500e6, bob);
         assertEq(pool.debtOf(bob, address(usdc)), 0);
@@ -147,7 +145,7 @@ contract BorrowRepayTest is BaseTest {
         LendingPool.MarketView memory m = pool.getMarket(address(usdc));
         assertGt(m.reserves, 0);
         vm.prank(admin);
-        pool.withdrawReserves(address(usdc), m.reserves, admin);
+        configurator.withdrawReserves(address(usdc), m.reserves, admin);
         assertEq(usdc.balanceOf(admin), m.reserves);
     }
 }

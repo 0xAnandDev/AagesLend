@@ -4,7 +4,7 @@ pragma solidity ^0.8.24;
 import {BaseTest} from "../utils/BaseTest.sol";
 import {ChainlinkOracle} from "../../src/oracle/ChainlinkOracle.sol";
 import {MockV3Aggregator} from "../../src/mocks/MockV3Aggregator.sol";
-import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol";
 
 contract ChainlinkOracleTest is BaseTest {
     MockV3Aggregator internal sequencer;
@@ -52,7 +52,9 @@ contract ChainlinkOracleTest is BaseTest {
 
     function test_onlyOwnerCanSetFeeds() public {
         vm.prank(bob);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, bob));
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, bob, bytes32(0))
+        );
         oracle.setFeed(address(weth), address(wethFeed), 1, 0, 0);
     }
 

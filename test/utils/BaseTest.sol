@@ -3,6 +3,7 @@ pragma solidity ^0.8.24;
 
 import {Test} from "forge-std/Test.sol";
 import {LendingPool} from "../../src/LendingPool.sol";
+import {PoolConfigurator} from "../../src/PoolConfigurator.sol";
 import {InterestRateModel} from "../../src/InterestRateModel.sol";
 import {ChainlinkOracle} from "../../src/oracle/ChainlinkOracle.sol";
 import {ALToken} from "../../src/tokens/ALToken.sol";
@@ -12,6 +13,7 @@ import {MockV3Aggregator} from "../../src/mocks/MockV3Aggregator.sol";
 /// @notice Shared fixture: USDC (6 dec, $1), WETH (18 dec, $2000), WBTC (8 dec, $60k) with 8-decimal feeds.
 abstract contract BaseTest is Test {
     LendingPool internal pool;
+    PoolConfigurator internal configurator;
     ChainlinkOracle internal oracle;
     InterestRateModel internal stableIrm;
     InterestRateModel internal volatileIrm;
@@ -27,7 +29,8 @@ abstract contract BaseTest is Test {
     ALToken internal alWeth;
     ALToken internal alWbtc;
 
-    address internal admin = makeAddr("admin");
+    address internal admin = makeAddr("admin"); // DEFAULT_ADMIN + RISK_ADMIN (the timelock in production)
+    address internal guardian = makeAddr("guardian"); // GUARDIAN_ROLE
     address internal alice = makeAddr("alice"); // supplier
     address internal bob = makeAddr("bob"); // borrower
     address internal carol = makeAddr("carol"); // liquidator
@@ -55,13 +58,15 @@ abstract contract BaseTest is Test {
         stableIrm = new InterestRateModel(0, 0.04e18, 0.6e18, 0.9e18);
         volatileIrm = new InterestRateModel(0, 0.07e18, 3e18, 0.8e18);
 
-        pool = new LendingPool(admin, address(oracle));
+        configurator = new PoolConfigurator(admin, admin, guardian);
+        pool = new LendingPool(address(configurator), address(oracle));
+        configurator.setPool(pool);
         alUsdc = _newALToken(usdc);
         alWeth = _newALToken(weth);
         alWbtc = _newALToken(wbtc);
-        pool.listMarket(address(usdc), address(alUsdc), address(stableIrm), _cfg(8000, 8500, 500, 1000));
-        pool.listMarket(address(weth), address(alWeth), address(volatileIrm), _cfg(7500, 8000, 500, 1500));
-        pool.listMarket(address(wbtc), address(alWbtc), address(volatileIrm), _cfg(7000, 7500, 1000, 2000));
+        configurator.listMarket(address(usdc), address(alUsdc), address(stableIrm), _cfg(8000, 8500, 500, 1000));
+        configurator.listMarket(address(weth), address(alWeth), address(volatileIrm), _cfg(7500, 8000, 500, 1500));
+        configurator.listMarket(address(wbtc), address(alWbtc), address(volatileIrm), _cfg(7000, 7500, 1000, 2000));
         vm.stopPrank();
 
         address[4] memory users = [alice, bob, carol, admin];
@@ -106,6 +111,12 @@ abstract contract BaseTest is Test {
     function _borrow(address user, MockERC20 token, uint256 amount) internal {
         vm.prank(user);
         pool.borrow(address(token), amount);
+    }
+
+    /// @dev Guardian adds flag bits (freeze / pauses) to a market.
+    function _guardianFlags(MockERC20 token, uint8 flags) internal {
+        vm.prank(guardian);
+        configurator.guardianSetFlags(address(token), flags);
     }
 
     function _hf(address user) internal view returns (uint256) {

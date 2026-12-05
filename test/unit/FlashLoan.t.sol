@@ -4,7 +4,6 @@ pragma solidity ^0.8.24;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC3156FlashBorrower} from "@openzeppelin/contracts/interfaces/IERC3156FlashBorrower.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
-import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {BaseTest} from "../utils/BaseTest.sol";
 import {LendingPool} from "../../src/LendingPool.sol";
 import {MockERC20} from "../../src/mocks/MockERC20.sol";
@@ -100,8 +99,7 @@ contract FlashLoanTest is BaseTest {
         assertEq(pool.maxFlashLoan(address(usdc)), 1_000_000e6);
         assertEq(pool.maxFlashLoan(address(wbtc)), 0);
         assertEq(pool.maxFlashLoan(makeAddr("unlisted")), 0);
-        vm.prank(admin);
-        pool.pause();
+        _guardianFlags(usdc, 4); // borrow paused also stops flash loans
         assertEq(pool.maxFlashLoan(address(usdc)), 0);
     }
 
@@ -152,9 +150,8 @@ contract FlashLoanTest is BaseTest {
         vm.expectRevert(abi.encodeWithSelector(LendingPool.MarketNotListed.selector, unlisted));
         pool.flashLoan(receiver, unlisted, 1, "");
 
-        vm.prank(admin);
-        pool.pause();
-        vm.expectRevert(Pausable.EnforcedPause.selector);
+        _guardianFlags(usdc, 1); // frozen
+        vm.expectRevert(abi.encodeWithSelector(LendingPool.MarketFrozen.selector, address(usdc)));
         pool.flashLoan(receiver, address(usdc), 1000e6, "");
     }
 
@@ -163,7 +160,7 @@ contract FlashLoanTest is BaseTest {
         weth.mint(address(receiver), fee);
         pool.flashLoan(receiver, address(weth), 50e18, "");
         vm.prank(admin);
-        pool.withdrawReserves(address(weth), fee, admin);
+        configurator.withdrawReserves(address(weth), fee, admin);
         assertEq(weth.balanceOf(admin), fee);
     }
 

@@ -106,14 +106,16 @@ contract ALTokenVaultTest is BaseTest {
         vault.withdraw(2000e6, alice, alice);
     }
 
-    function test_maxFunctionsZeroWhenPaused() public {
+    function test_maxDepositZeroWhenFrozenButWithdrawStaysOpen() public {
         _deposit(alice, 1000e6);
-        vm.prank(admin);
-        pool.pause();
+        _guardianFlags(usdc, 15);
         assertEq(vault.maxDeposit(alice), 0);
         assertEq(vault.maxMint(alice), 0);
-        assertEq(vault.maxWithdraw(alice), 0);
-        assertEq(vault.maxRedeem(alice), 0);
+        // the vault has no debt, so its withdrawals are never paused
+        assertApproxEqAbs(vault.maxWithdraw(alice), 1000e6, 1);
+        assertGt(vault.maxRedeem(alice), 0);
+        vm.prank(alice);
+        vault.withdraw(500e6, alice, alice);
     }
 
     function test_maxDepositRespectsSupplyCap() public {
@@ -122,7 +124,7 @@ contract ALTokenVaultTest is BaseTest {
         LendingPool.AssetConfig memory c = pool.getAssetConfig(address(usdc));
         c.supplyCap = 5000e6;
         vm.prank(admin);
-        pool.setAssetConfig(address(usdc), c);
+        configurator.setAssetConfig(address(usdc), c);
         _deposit(alice, 1000e6);
         assertEq(vault.maxDeposit(alice), 4000e6);
         assertEq(vault.maxMint(alice), vault.convertToShares(4000e6));

@@ -3,7 +3,6 @@ pragma solidity ^0.8.24;
 
 import {BaseTest} from "../utils/BaseTest.sol";
 import {LendingPool} from "../../src/LendingPool.sol";
-import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 
 contract SupplyWithdrawTest is BaseTest {
     function test_supply_mintsSharesOneToOneOnEmptyMarket() public {
@@ -45,7 +44,7 @@ contract SupplyWithdrawTest is BaseTest {
         LendingPool.AssetConfig memory c = _cfg(8000, 8500, 500, 1000);
         c.supplyCap = 1000e6;
         vm.prank(admin);
-        pool.setAssetConfig(address(usdc), c);
+        configurator.setAssetConfig(address(usdc), c);
 
         _supply(alice, usdc, 1000e6);
         usdc.mint(alice, 1);
@@ -108,15 +107,14 @@ contract SupplyWithdrawTest is BaseTest {
         assertGt(supplied, 10_000e6, "supplier should earn interest");
     }
 
-    function test_pause_blocksSupplyAndWithdraw() public {
+    function test_pause_blocksSupplyButNotDebtFreeWithdraw() public {
         _supply(alice, usdc, 100e6);
-        vm.prank(admin);
-        pool.pause();
+        _guardianFlags(usdc, 2 | 8); // supply + withdraw paused
         usdc.mint(alice, 1e6);
         vm.startPrank(alice);
-        vm.expectRevert(Pausable.EnforcedPause.selector);
+        vm.expectRevert(abi.encodeWithSelector(LendingPool.ActionPaused.selector, address(usdc)));
         pool.supply(address(usdc), 1e6, alice);
-        vm.expectRevert(Pausable.EnforcedPause.selector);
+        // alice has no debt, so her withdrawal can never be paused
         pool.withdraw(address(usdc), 1e6, alice);
         vm.stopPrank();
     }

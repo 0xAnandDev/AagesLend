@@ -20,7 +20,8 @@ import {ALToken} from "../tokens/ALToken.sol";
 ///        count, so the vault uses a decimals offset of 6 (1e6 virtual shares) to make the classic
 ///        first-depositor inflation attack cost the attacker far more than it could take.
 ///      - The vault never borrows, so the collateral flag the pool sets on its first supply has no effect.
-///      - `max*` functions return 0 while the pool is paused and respect the supply cap and available cash.
+///      - `maxDeposit`/`maxMint` return 0 while the market is frozen or its supply is paused, and respect the
+///        supply cap. Withdrawals are never paused for the vault (it has no debt) and are limited only by cash.
 contract ALTokenVault is ERC4626 {
     using SafeERC20 for IERC20;
 
@@ -46,8 +47,8 @@ contract ALTokenVault is ERC4626 {
     }
 
     function maxDeposit(address) public view override returns (uint256) {
-        if (pool.paused()) return 0;
         LendingPool.MarketView memory m = pool.getMarket(asset());
+        if (m.flags & (pool.FLAG_FROZEN() | pool.FLAG_SUPPLY_PAUSED()) != 0) return 0;
         if (m.config.supplyCap == 0) return type(uint256).max;
         return m.config.supplyCap > m.totalSupplied ? m.config.supplyCap - m.totalSupplied : 0;
     }
@@ -58,14 +59,12 @@ contract ALTokenVault is ERC4626 {
     }
 
     function maxWithdraw(address owner) public view override returns (uint256) {
-        if (pool.paused()) return 0;
         uint256 own = _convertToAssets(balanceOf(owner), Math.Rounding.Floor);
         uint256 cash = pool.getMarket(asset()).cash;
         return own < cash ? own : cash;
     }
 
     function maxRedeem(address owner) public view override returns (uint256) {
-        if (pool.paused()) return 0;
         uint256 own = balanceOf(owner);
         uint256 byCash = _convertToShares(pool.getMarket(asset()).cash, Math.Rounding.Floor);
         return own < byCash ? own : byCash;

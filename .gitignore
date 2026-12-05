@@ -44,3 +44,9 @@ Thumbs.db
 # Local Anvil deployments change every run
 deployments/31337.json
 lcov.info
+
+# Halmos (symbolic tests) build output
+out-halmos/
+cache-halmos/
+out-slither/
+cache-slither/

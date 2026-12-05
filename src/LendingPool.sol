@@ -4,8 +4,6 @@ pragma solidity ^0.8.24;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
-import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IERC3156FlashBorrower} from "@openzeppelin/contracts/interfaces/IERC3156FlashBorrower.sol";
@@ -28,11 +26,18 @@ import {ILendingPool} from "./interfaces/ILendingPool.sol";
 ///        share price (first-depositor inflation attack). Share math also uses a virtual share/asset of 1.
 ///      - Rounding always favors the protocol: shares minted and collateral valued round down; shares
 ///        burned, debt owed and debt valued round up.
-///      - Pausing stops supply, withdraw, borrow and collateral changes. Repay and liquidate always work.
+///      - Admin functions can only be called by the PoolConfigurator, which holds the roles (timelocked admin,
+///        bounded risk admin, guardian). Each market has a freeze flag (no new supply, borrow or collateral) and
+///        per-action pause flags. Repay, liquidate and withdrawals that can't hurt a borrower's health are
+///        never blocked.
+///      - Borrowing is blocked while the oracle reports that a secondary price source disagrees with the
+///        primary for the borrowed asset or any of the borrower's collateral.
+///      - Bad debt not covered by reserves is socialized to suppliers and recorded as the market's `deficit`,
+///        which reserves or a backstop can pay back later.
 ///      - Flash loans (EIP-3156) lend idle cash for one transaction. The fee goes to protocol reserves. The
 ///        callback cannot re-enter the pool, so share prices can't be read or used while cash is out.
 ///      - Fee-on-transfer and rebasing tokens are not supported.
-contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausable, ReentrancyGuard {
+contract LendingPool is ILendingPool, IERC3156FlashLender, ReentrancyGuard {
     using SafeERC20 for IERC20;
     using Math for uint256;
 
@@ -54,6 +59,11 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
     /// @notice Flash loan fee, in bps of the amount borrowed (0.09%).
     uint256 public constant FLASH_LOAN_FEE_BPS = 9;
     bytes32 internal constant FLASH_LOAN_CALLBACK_SUCCESS = keccak256("ERC3156FlashBorrower.onFlashLoan");
+    /// @notice Market flag bits (see `setMarketFlags`).
+    uint8 public constant FLAG_FROZEN = 1; // no new supply, borrow, flash loan or collateral enable
+    uint8 public constant FLAG_SUPPLY_PAUSED = 2;
+    uint8 public constant FLAG_BORROW_PAUSED = 4; // also blocks flash loans
+    uint8 public constant FLAG_WITHDRAW_PAUSED = 8; // only blocks moves of collateral that backs debt
 
     // ---------------------------------------------------------------------
     // Types and storage
@@ -79,6 +89,7 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
         bool listed;
         uint8 decimals;
         uint40 lastAccrual;
+        uint8 flags; // FLAG_* bits
         ALToken alToken;
         IInterestRateModel irm;
         AssetConfig config;
@@ -86,6 +97,7 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
         uint256 totalScaledDebt; // sum of users' scaled debt
         uint256 borrowIndex; // 1e18-scaled, grows with interest
         uint256 reserves; // protocol's share of interest, part of `cash + debt`
+        uint256 deficit; // bad debt not covered by reserves (already socialized), still to be paid back
     }
 
     struct AccountData {
@@ -110,9 +122,17 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
         uint256 supplyRate; // annual, 1e18 = 100%
         uint256 exchangeRate; // underlying units redeemable for 1e18 shares
         uint256 price; // 1e18 USD per whole token
+        uint8 flags; // FLAG_* bits
+        uint256 deficit;
     }
 
+    /// @notice The only address allowed to call admin functions. Holds and enforces the roles.
+    address public immutable configurator;
     IPriceOracle public oracle;
+    /// @notice Liquidation dust threshold in 1e18 USD (0 = off). A position whose debt or collateral in the
+    ///         liquidated markets is worth less than this can be liquidated in full, and a liquidation may not
+    ///         leave debt, or collateral backing remaining debt, worth less than half of it.
+    uint256 public dustThresholdUsd;
     address[] internal _assets;
     mapping(address asset => Market) internal _markets;
     /// @notice user => asset => scaled debt (debt = scaled * borrowIndex / 1e18).
@@ -150,6 +170,9 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
     event FlashLoan(
         address indexed receiver, address indexed initiator, address indexed asset, uint256 amount, uint256 fee
     );
+    event MarketFlagsUpdated(address indexed asset, uint8 flags);
+    event DustThresholdUpdated(uint256 thresholdUsd);
+    event DeficitCovered(address indexed asset, address indexed payer, uint256 amount, bool fromReserves);
 
     // ---------------------------------------------------------------------
     // Errors
@@ -174,15 +197,30 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
     error OnlyALToken();
     error InvalidALToken();
     error FlashLoanCallbackFailed();
+    error OnlyConfigurator();
+    error MarketFrozen(address asset);
+    error ActionPaused(address asset);
+    error PriceDeviation(address asset);
+    error DustLeftover();
 
     // ---------------------------------------------------------------------
     // Constructor
     // ---------------------------------------------------------------------
 
-    constructor(address owner_, address oracle_) Ownable(owner_) {
-        if (oracle_ == address(0)) revert ZeroAddress();
+    constructor(address configurator_, address oracle_) {
+        if (configurator_ == address(0) || oracle_ == address(0)) revert ZeroAddress();
+        configurator = configurator_;
         oracle = IPriceOracle(oracle_);
         emit OracleUpdated(oracle_);
+    }
+
+    modifier onlyConfigurator() {
+        _onlyConfigurator();
+        _;
+    }
+
+    function _onlyConfigurator() internal view {
+        if (msg.sender != configurator) revert OnlyConfigurator();
     }
 
     // ---------------------------------------------------------------------
@@ -193,15 +231,11 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
     /// @dev A user's own first supply of an asset with LTV > 0 enables it as collateral automatically.
     ///      Supplying on behalf of someone else never changes their collateral settings (prevents griefing a
     ///      user by making their health checks depend on an extra price feed).
-    function supply(address asset, uint256 amount, address onBehalfOf)
-        external
-        nonReentrant
-        whenNotPaused
-        returns (uint256 shares)
-    {
+    function supply(address asset, uint256 amount, address onBehalfOf) external nonReentrant returns (uint256 shares) {
         if (amount == 0) revert ZeroAmount();
         if (onBehalfOf == address(0)) revert ZeroAddress();
         Market storage m = _accrue(asset);
+        _checkFlags(asset, m.flags, FLAG_SUPPLY_PAUSED);
 
         uint256 supplied = _totalSupplied(m);
         if (m.config.supplyCap != 0 && supplied + amount > m.config.supplyCap) revert SupplyCapExceeded();
@@ -223,12 +257,9 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
     }
 
     /// @notice Withdraw `amount` of `asset` to `to`. Pass type(uint256).max to withdraw everything.
-    function withdraw(address asset, uint256 amount, address to)
-        external
-        nonReentrant
-        whenNotPaused
-        returns (uint256 withdrawn)
-    {
+    /// @dev Never blocked for a user with no debt or for a non-collateral supply. While the market's withdrawals
+    ///      are paused, a borrower can't withdraw collateral that backs their debt.
+    function withdraw(address asset, uint256 amount, address to) external nonReentrant returns (uint256 withdrawn) {
         if (amount == 0) revert ZeroAmount();
         if (to == address(0)) revert ZeroAddress();
         Market storage m = _accrue(asset);
@@ -250,16 +281,17 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
         m.alToken.burn(msg.sender, shares);
         m.cash -= withdrawn;
 
-        _requireWithinBorrowLimit(msg.sender);
+        _checkCollateralMove(msg.sender, asset, m.flags);
 
         IERC20(asset).safeTransfer(to, withdrawn);
         emit Withdraw(asset, msg.sender, to, withdrawn, shares);
     }
 
     /// @notice Borrow `amount` of `asset` against the caller's enabled collateral.
-    function borrow(address asset, uint256 amount) external nonReentrant whenNotPaused {
+    function borrow(address asset, uint256 amount) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
         Market storage m = _accrue(asset);
+        _checkFlags(asset, m.flags, FLAG_BORROW_PAUSED);
         if (!m.config.borrowEnabled) revert BorrowNotEnabled();
         if (amount > m.cash) revert InsufficientLiquidity();
 
@@ -270,6 +302,7 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
         m.cash -= amount;
 
         _requireWithinBorrowLimit(msg.sender);
+        _requireNoPriceDeviation(msg.sender, asset);
 
         IERC20(asset).safeTransfer(msg.sender, amount);
         emit Borrow(asset, msg.sender, amount, scaled);
@@ -284,11 +317,17 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
     }
 
     /// @notice Enable or disable a supplied asset as collateral.
-    function setCollateral(address asset, bool enabled) external nonReentrant whenNotPaused {
+    function setCollateral(address asset, bool enabled) external nonReentrant {
         Market storage m = _accrue(asset);
-        if (enabled && m.config.ltv == 0) revert NotCollateral();
-        isCollateral[msg.sender][asset] = enabled;
-        if (!enabled) _requireWithinBorrowLimit(msg.sender);
+        if (enabled) {
+            if (m.config.ltv == 0) revert NotCollateral();
+            if (m.flags & FLAG_FROZEN != 0) revert MarketFrozen(asset);
+            isCollateral[msg.sender][asset] = true;
+        } else {
+            if (m.flags & FLAG_WITHDRAW_PAUSED != 0 && _hasDebt(msg.sender)) revert ActionPaused(asset);
+            isCollateral[msg.sender][asset] = false;
+            _requireWithinBorrowLimit(msg.sender);
+        }
         emit CollateralToggled(msg.sender, asset, enabled);
     }
 
@@ -315,12 +354,16 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
 
         uint256 debt = _debtOf(dm, scaledDebtOf[borrower][debtAsset]);
         if (debt == 0) revert NoDebt();
-        uint256 maxRepay = hf < FULL_LIQUIDATION_HF ? debt : debt * CLOSE_FACTOR_BPS / BPS;
+        uint256 maxRepay = debt;
+        if (hf >= FULL_LIQUIDATION_HF && !_isDustPosition(dm, cm, debtAsset, collateralAsset, borrower, debt)) {
+            maxRepay = debt * CLOSE_FACTOR_BPS / BPS;
+        }
         repaid = repayAmount < maxRepay ? repayAmount : maxRepay;
 
         uint256 sharesSeized;
         (repaid, seized, sharesSeized) = _computeSeize(dm, cm, debtAsset, collateralAsset, borrower, repaid);
         if (sharesSeized == 0) revert ZeroAmount();
+        _checkDustLeftover(cm, debtAsset, collateralAsset, borrower, debt - repaid, sharesSeized);
 
         // repaid can round to 0 only when sweeping dust collateral; the write-off below then clears the debt.
         if (repaid != 0) _repay(dm, debtAsset, msg.sender, borrower, repaid);
@@ -340,7 +383,7 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
     /// @inheritdoc IERC3156FlashLender
     function maxFlashLoan(address token) external view returns (uint256) {
         Market storage m = _markets[token];
-        return m.listed && !paused() ? m.cash : 0;
+        return m.listed && m.flags & (FLAG_FROZEN | FLAG_BORROW_PAUSED) == 0 ? m.cash : 0;
     }
 
     /// @inheritdoc IERC3156FlashLender
@@ -357,11 +400,11 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
     function flashLoan(IERC3156FlashBorrower receiver, address token, uint256 amount, bytes calldata data)
         external
         nonReentrant
-        whenNotPaused
         returns (bool)
     {
         if (amount == 0) revert ZeroAmount();
         Market storage m = _accrue(token);
+        _checkFlags(token, m.flags, FLAG_BORROW_PAUSED);
         if (amount > m.cash) revert InsufficientLiquidity();
         uint256 fee = flashFee(token, amount);
 
@@ -385,18 +428,22 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
 
     /// @inheritdoc ILendingPool
     function validateTransfer(address asset, address from) external view {
-        if (msg.sender != address(_markets[asset].alToken)) revert OnlyALToken();
-        if (isCollateral[from][asset]) _requireWithinBorrowLimit(from);
+        Market storage m = _markets[asset];
+        if (msg.sender != address(m.alToken)) revert OnlyALToken();
+        if (isCollateral[from][asset]) _checkCollateralMove(from, asset, m.flags);
     }
 
     // ---------------------------------------------------------------------
-    // Admin
+    // Admin (PoolConfigurator only: roles, timelock and change bounds are enforced there)
     // ---------------------------------------------------------------------
 
     /// @notice List a new market with its pre-deployed ALToken.
     /// @dev The ALToken is deployed separately (keeps this contract under the 24 KB size limit) and must
     ///      point at this pool and `asset`, match its decimals and have no supply yet.
-    function listMarket(address asset, address alToken, address irm, AssetConfig calldata config) external onlyOwner {
+    function listMarket(address asset, address alToken, address irm, AssetConfig calldata config)
+        external
+        onlyConfigurator
+    {
         if (asset == address(0) || alToken == address(0) || irm == address(0)) revert ZeroAddress();
         if (_markets[asset].listed) revert MarketAlreadyListed(asset);
         if (_assets.length >= MAX_ASSETS) revert TooManyMarkets();
@@ -423,28 +470,28 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
         emit AssetConfigUpdated(asset, config);
     }
 
-    function setAssetConfig(address asset, AssetConfig calldata config) external onlyOwner {
+    function setAssetConfig(address asset, AssetConfig calldata config) external onlyConfigurator {
         _validateConfig(config);
         Market storage m = _accrue(asset);
         m.config = config;
         emit AssetConfigUpdated(asset, config);
     }
 
-    function setInterestRateModel(address asset, address irm) external onlyOwner {
+    function setInterestRateModel(address asset, address irm) external onlyConfigurator {
         if (irm == address(0)) revert ZeroAddress();
         Market storage m = _accrue(asset);
         m.irm = IInterestRateModel(irm);
         emit InterestRateModelUpdated(asset, irm);
     }
 
-    function setOracle(address oracle_) external onlyOwner {
+    function setOracle(address oracle_) external onlyConfigurator {
         if (oracle_ == address(0)) revert ZeroAddress();
         oracle = IPriceOracle(oracle_);
         emit OracleUpdated(oracle_);
     }
 
     /// @notice Send accrued protocol reserves to `to`.
-    function withdrawReserves(address asset, uint256 amount, address to) external onlyOwner nonReentrant {
+    function withdrawReserves(address asset, uint256 amount, address to) external onlyConfigurator nonReentrant {
         if (to == address(0)) revert ZeroAddress();
         Market storage m = _accrue(asset);
         if (amount > m.reserves || amount > m.cash) revert InsufficientLiquidity();
@@ -454,12 +501,39 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
         emit ReservesWithdrawn(asset, to, amount);
     }
 
-    function pause() external onlyOwner {
-        _pause();
+    /// @notice Set a market's FLAG_* bits (freeze and per-action pauses).
+    function setMarketFlags(address asset, uint8 flags) external onlyConfigurator {
+        Market storage m = _accrue(asset);
+        m.flags = flags;
+        emit MarketFlagsUpdated(asset, flags);
     }
 
-    function unpause() external onlyOwner {
-        _unpause();
+    function setDustThreshold(uint256 thresholdUsd) external onlyConfigurator {
+        dustThresholdUsd = thresholdUsd;
+        emit DustThresholdUpdated(thresholdUsd);
+    }
+
+    /// @notice Pay back up to `amount` of a market's deficit out of its protocol reserves (reserves come first in
+    ///         the loss order). Moves value from the protocol to suppliers; no tokens move.
+    function absorbDeficitWithReserves(address asset, uint256 amount) external onlyConfigurator {
+        Market storage m = _accrue(asset);
+        if (amount > m.deficit) amount = m.deficit;
+        if (amount > m.reserves) amount = m.reserves;
+        m.reserves -= amount;
+        m.deficit -= amount;
+        emit DeficitCovered(asset, msg.sender, amount, true);
+    }
+
+    /// @notice Anyone (treasury, backstop, insurer) can pay back a market's deficit with fresh tokens, which
+    ///         restores suppliers' share price.
+    function coverDeficit(address asset, uint256 amount) external nonReentrant returns (uint256 paid) {
+        Market storage m = _accrue(asset);
+        paid = amount < m.deficit ? amount : m.deficit;
+        if (paid == 0) revert ZeroAmount();
+        m.deficit -= paid;
+        m.cash += paid;
+        IERC20(asset).safeTransferFrom(msg.sender, address(this), paid);
+        emit DeficitCovered(asset, msg.sender, paid, false);
     }
 
     /// @notice Accrue interest on a market without doing anything else (keepers, tests).
@@ -533,6 +607,8 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
         v.borrowRate = m.irm.getBorrowRatePerSecond(v.utilization) * SECONDS_PER_YEAR;
         v.supplyRate = v.borrowRate * v.utilization * (BPS - m.config.reserveFactor) / (WAD * BPS);
         v.exchangeRate = _toAssets(m, v.totalSupplied, WAD, Math.Rounding.Floor);
+        v.flags = m.flags;
+        v.deficit = m.deficit;
         try oracle.getPrice(asset) returns (uint256 p) {
             v.price = p;
         } catch {}
@@ -719,6 +795,7 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
             m.totalScaledDebt -= scaled;
             uint256 covered = amount < m.reserves ? amount : m.reserves;
             m.reserves -= covered;
+            m.deficit += amount - covered;
             emit BadDebtWrittenOff(user, a, amount, covered);
         }
     }
@@ -764,6 +841,74 @@ contract LendingPool is ILendingPool, IERC3156FlashLender, Ownable2Step, Pausabl
             if (scaledDebtOf[user][_assets[i]] != 0) return true;
         }
         return false;
+    }
+
+    /// @dev Frozen blocks every action that adds risk; `pausedBit` is the action's own pause flag.
+    function _checkFlags(address asset, uint8 flags, uint8 pausedBit) internal pure {
+        if (flags & FLAG_FROZEN != 0) revert MarketFrozen(asset);
+        if (flags & pausedBit != 0) revert ActionPaused(asset);
+    }
+
+    /// @dev Collateral leaving a borrower's account (withdraw, transfer, collateral off): blocked while the
+    ///      market's withdrawals are paused, and must keep debt within the borrow limit. Users with no debt are
+    ///      never blocked.
+    function _checkCollateralMove(address user, address asset, uint8 flags) internal view {
+        if (!_hasDebt(user)) return;
+        if (flags & FLAG_WITHDRAW_PAUSED != 0 && isCollateral[user][asset]) revert ActionPaused(asset);
+        AccountData memory d = _accountData(user);
+        if (d.debtUsd > d.borrowLimitUsd) revert ExceedsBorrowLimit();
+    }
+
+    /// @dev New debt is refused while a secondary price source disagrees with the primary for the borrowed asset
+    ///      or for any of the borrower's collateral (a manipulated collateral price is the usual attack).
+    function _requireNoPriceDeviation(address user, address asset) internal view {
+        if (oracle.isPriceDeviated(asset)) revert PriceDeviation(asset);
+        uint256 n = _assets.length;
+        for (uint256 i; i < n; ++i) {
+            address a = _assets[i];
+            if (isCollateral[user][a] && oracle.isPriceDeviated(a)) revert PriceDeviation(a);
+        }
+    }
+
+    /// @dev USD value of `amount` of a market's underlying (rounded down).
+    function _usd(address asset, uint8 decimals, uint256 amount) internal view returns (uint256) {
+        return amount.mulDiv(oracle.getPrice(asset), 10 ** decimals);
+    }
+
+    function _isDustPosition(
+        Market storage dm,
+        Market storage cm,
+        address debtAsset,
+        address collateralAsset,
+        address borrower,
+        uint256 debt
+    ) internal view returns (bool) {
+        uint256 dust = dustThresholdUsd;
+        if (dust == 0) return false;
+        if (_usd(debtAsset, dm.decimals, debt) < dust) return true;
+        uint256 coll = _toAssets(cm, _totalSupplied(cm), cm.alToken.balanceOf(borrower), Math.Rounding.Floor);
+        return _usd(collateralAsset, cm.decimals, coll) < dust;
+    }
+
+    /// @dev Called after the seize is computed but before it happens. A liquidation that leaves debt must not
+    ///      leave that debt, or the collateral left in the seized market, worth less than half the dust threshold.
+    function _checkDustLeftover(
+        Market storage cm,
+        address debtAsset,
+        address collateralAsset,
+        address borrower,
+        uint256 debtLeft,
+        uint256 sharesSeized
+    ) internal view {
+        uint256 minLeft = dustThresholdUsd / 2;
+        if (minLeft == 0 || debtLeft == 0) return;
+        // All of this collateral taken: what is left is either backed by other collateral or written off as bad
+        // debt at the end of liquidate(), so it can't become a stuck dust position.
+        uint256 sharesLeft = cm.alToken.balanceOf(borrower) - sharesSeized;
+        if (sharesLeft == 0) return;
+        if (_usd(debtAsset, _markets[debtAsset].decimals, debtLeft) < minLeft) revert DustLeftover();
+        uint256 collLeft = _toAssets(cm, _totalSupplied(cm), sharesLeft, Math.Rounding.Floor);
+        if (_usd(collateralAsset, cm.decimals, collLeft) < minLeft) revert DustLeftover();
     }
 
     function _validateConfig(AssetConfig calldata c) internal pure {

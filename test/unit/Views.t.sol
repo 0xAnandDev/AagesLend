@@ -49,19 +49,18 @@ contract ViewsTest is BaseTest {
     function test_adminCanSwapOracleAndRateModel() public {
         InterestRateModel irm = new InterestRateModel(0.5e18, 0, 0, 0.5e18);
         vm.startPrank(admin);
-        pool.setInterestRateModel(address(usdc), address(irm));
+        configurator.setInterestRateModel(address(usdc), address(irm));
         vm.expectRevert(LendingPool.ZeroAddress.selector);
-        pool.setOracle(address(0));
-        pool.setOracle(address(oracle));
+        configurator.setOracle(address(0));
+        configurator.setOracle(address(oracle));
         vm.stopPrank();
         assertEq(pool.getMarket(address(usdc)).borrowRate, (uint256(0.5e18) / 365 days) * 365 days);
     }
 
     function test_unpause() public {
-        vm.startPrank(admin);
-        pool.pause();
-        pool.unpause();
-        vm.stopPrank();
+        _guardianFlags(usdc, 15);
+        vm.prank(admin); // risk admin (timelock) is the only one who can clear flags
+        configurator.setMarketFlags(address(usdc), 0);
         _supply(alice, usdc, 1e6);
     }
 }

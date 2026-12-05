@@ -5,7 +5,7 @@ import {BaseTest} from "../utils/BaseTest.sol";
 import {LendingPool} from "../../src/LendingPool.sol";
 import {ALToken} from "../../src/tokens/ALToken.sol";
 import {MockERC20} from "../../src/mocks/MockERC20.sol";
-import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol";
 
 /// @notice Regression tests for the attacks that drained the old AagesLendCore, plus known DeFi attack patterns.
 contract SecurityTest is BaseTest {
@@ -14,8 +14,10 @@ contract SecurityTest is BaseTest {
         MockERC20 junk = new MockERC20("Junk", "JUNK", 18, 0);
         ALToken alJunk = _newALToken(junk);
         vm.prank(bob);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, bob));
-        pool.listMarket(address(junk), address(alJunk), address(stableIrm), _cfg(8000, 8500, 500, 1000));
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, bob, bytes32(0))
+        );
+        configurator.listMarket(address(junk), address(alJunk), address(stableIrm), _cfg(8000, 8500, 500, 1000));
     }
 
     function test_alTokenRejectsZeroAddresses() public {
@@ -32,11 +34,11 @@ contract SecurityTest is BaseTest {
         ALToken wrongDecimals = new ALToken(address(pool), address(t), 6, "x", "x");
         vm.startPrank(admin);
         vm.expectRevert(LendingPool.InvalidALToken.selector);
-        pool.listMarket(address(t), address(wrongPool), address(stableIrm), _cfg(0, 0, 0, 0));
+        configurator.listMarket(address(t), address(wrongPool), address(stableIrm), _cfg(0, 0, 0, 0));
         vm.expectRevert(LendingPool.InvalidALToken.selector);
-        pool.listMarket(address(t), address(wrongAsset), address(stableIrm), _cfg(0, 0, 0, 0));
+        configurator.listMarket(address(t), address(wrongAsset), address(stableIrm), _cfg(0, 0, 0, 0));
         vm.expectRevert(LendingPool.InvalidALToken.selector);
-        pool.listMarket(address(t), address(wrongDecimals), address(stableIrm), _cfg(0, 0, 0, 0));
+        configurator.listMarket(address(t), address(wrongDecimals), address(stableIrm), _cfg(0, 0, 0, 0));
         vm.stopPrank();
     }
 
@@ -114,31 +116,45 @@ contract SecurityTest is BaseTest {
         pool.validateTransfer(address(weth), bob);
     }
 
-    function test_adminFunctionsAreOwnerOnly() public {
+    function test_adminFunctionsNeedRoles() public {
         vm.startPrank(bob);
-        bytes memory err = abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, bob);
-        vm.expectRevert(err);
-        pool.setAssetConfig(address(usdc), _cfg(1, 2, 0, 0));
-        vm.expectRevert(err);
-        pool.setOracle(bob);
-        vm.expectRevert(err);
-        pool.withdrawReserves(address(usdc), 0, bob);
-        vm.expectRevert(err);
-        pool.pause();
+        bytes32 riskAdmin = configurator.RISK_ADMIN_ROLE();
+        bytes memory errAdmin =
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, bob, bytes32(0));
+        bytes memory errRisk =
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, bob, riskAdmin);
+        vm.expectRevert(errRisk);
+        configurator.setAssetConfig(address(usdc), _cfg(1, 2, 0, 0));
+        vm.expectRevert(errAdmin);
+        configurator.setOracle(bob);
+        vm.expectRevert(errAdmin);
+        configurator.withdrawReserves(address(usdc), 0, bob);
+        vm.expectRevert(errRisk);
+        configurator.setMarketFlags(address(usdc), 1);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IAccessControl.AccessControlUnauthorizedAccount.selector, bob, configurator.GUARDIAN_ROLE()
+            )
+        );
+        configurator.guardianFreeze(address(usdc));
         vm.stopPrank();
     }
 
-    function test_ownershipTransferIsTwoStep() public {
-        vm.prank(admin);
-        pool.transferOwnership(bob);
-        assertEq(pool.owner(), admin);
-        vm.prank(bob);
-        pool.acceptOwnership();
-        assertEq(pool.owner(), bob);
+    function test_poolAdminFunctionsOnlyAcceptTheConfigurator() public {
+        vm.startPrank(admin);
+        vm.expectRevert(LendingPool.OnlyConfigurator.selector);
+        pool.setAssetConfig(address(usdc), _cfg(1, 2, 0, 0));
+        vm.expectRevert(LendingPool.OnlyConfigurator.selector);
+        pool.setOracle(bob);
+        vm.expectRevert(LendingPool.OnlyConfigurator.selector);
+        pool.withdrawReserves(address(usdc), 0, bob);
+        vm.expectRevert(LendingPool.OnlyConfigurator.selector);
+        pool.setMarketFlags(address(usdc), 1);
+        vm.stopPrank();
     }
 
     function test_configValidation() public {
-        vm.startPrank(admin);
+        vm.startPrank(address(configurator)); // validation lives in the pool, below the configurator's bounds
         vm.expectRevert(LendingPool.InvalidConfig.selector);
         pool.setAssetConfig(address(usdc), _cfg(9000, 8500, 500, 1000)); // ltv > threshold
         vm.expectRevert(LendingPool.InvalidConfig.selector);
@@ -155,15 +171,15 @@ contract SecurityTest is BaseTest {
     function test_cannotListTwiceOrPastMax() public {
         vm.startPrank(admin);
         vm.expectRevert(abi.encodeWithSelector(LendingPool.MarketAlreadyListed.selector, address(usdc)));
-        pool.listMarket(address(usdc), address(alUsdc), address(stableIrm), _cfg(8000, 8500, 500, 1000));
+        configurator.listMarket(address(usdc), address(alUsdc), address(stableIrm), _cfg(8000, 8500, 500, 1000));
         for (uint256 i = 3; i < pool.MAX_ASSETS(); ++i) {
             MockERC20 t = new MockERC20("T", "T", 18, 0);
-            pool.listMarket(address(t), address(_newALToken(t)), address(stableIrm), _cfg(0, 0, 0, 0));
+            configurator.listMarket(address(t), address(_newALToken(t)), address(stableIrm), _cfg(0, 0, 0, 0));
         }
         MockERC20 extra = new MockERC20("T", "T", 18, 0);
         ALToken alExtra = _newALToken(extra);
         vm.expectRevert(LendingPool.TooManyMarkets.selector);
-        pool.listMarket(address(extra), address(alExtra), address(stableIrm), _cfg(0, 0, 0, 0));
+        configurator.listMarket(address(extra), address(alExtra), address(stableIrm), _cfg(0, 0, 0, 0));
         vm.stopPrank();
     }
 

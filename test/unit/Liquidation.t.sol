@@ -94,8 +94,8 @@ contract LiquidationTest is BaseTest {
 
     function test_liquidationWorksWhilePaused() public {
         _setPrice(wethFeed, 1800e8);
-        vm.prank(admin);
-        pool.pause();
+        _guardianFlags(weth, 15);
+        _guardianFlags(usdc, 15);
         vm.prank(carol);
         pool.liquidate(address(weth), address(usdc), bob, 100e6);
     }
